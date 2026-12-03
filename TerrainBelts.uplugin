@@ -1,11 +1,11 @@
 {
 	"FileVersion": 3,
 	"Version": 1,
-	"VersionName": "1.2.3",
-	"SemVersion": "1.2.3",
+	"VersionName": "1.2.6",
+	"SemVersion": "1.2.6",
 	"GameVersion": ">=491125",
 	"FriendlyName": "Terrain Belts",
-	"Description": "Press Alt + T while placing a conveyor belt, pipe, hypertube or railway track to toggle Follow Terrain: the Default, Straight and Curve build modes then drape over the ground instead of cutting straight through it. The key is rebindable under Options > Controls.",
+	"Description": "Press Alt + T at any time to open the Build Options panel and switch on Follow Terrain: the Default, Straight and Curve build modes of conveyor belts, pipes, hypertubes and railway tracks then drape over the ground instead of cutting straight through it. The key is rebindable under Options > Controls.",
 	"Category": "Modding",
 	"CreatedBy": "leanwrldd",
 	"CreatedByURL": "",
@@ -28,6 +28,11 @@
 			"Name": "SML",
 			"Enabled": true,
 			"SemVersion": "^3.12.0"
+		},
+		{
+			"Name": "AbstractInstance",
+			"Enabled": true,
+			"BasePlugin": true
 		}
 	]
 }

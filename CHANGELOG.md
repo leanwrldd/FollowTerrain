@@ -1,5 +1,73 @@
 # Changelog
 
+## 1.2.6
+
+### Added
+- Better Straight pipe build mode, moved here from Vertical Fixes. Level and vertical runs with
+  clean 90 degree bends, and scroll to choose which way the end faces. Bends between a level and a
+  vertical run use a 2 m radius so they no longer look kinked. It replaces vanilla Straight by
+  default; turn that off under Mods > Terrain Belts.
+- **Avoid Collisions** build option, in the Alt + T panel. It works like Follow Terrain, but
+  belts, pipes and hypertubes also rise over buildings: foundations, walls, machines, other belts
+  and pipes. Whatever the belt or pipe connects to at either end is left alone. Railway tracks just
+  follow the terrain.
+  Where a building is too tall to rise over, the route goes round it instead, keeping clear of it
+  with rounded corners. Only where there is no way round either is the placement blocked.
+  An automatic lift doesn't climb through a foundation or other building unless Attachments is
+  on to put a floor hole in.
+- **Attachments** build option, in the Alt + T panel. Where a belt, lift, pipe or hypertube goes
+  straight through a foundation or a wall, the matching hole is placed with it: a lift or pipe
+  floor hole in a foundation, a conveyor or pipe wall hole in a wall. The holes are paid for and
+  built along with the rest, and only holes you have unlocked are used. The belt or pipe runs
+  through the hole rather than connecting to it. Works with any build mode.
+  The lifts and belt pieces of an automatic lift get their holes too.
+
+### Changed
+- **Alt + T now opens a Build Options panel** instead of flipping Follow Terrain straight away.
+  It opens at any time, not only while building, so options can be set before the build gun is out.
+  Click an option, or press its number, to switch it on or off; Esc, Alt + T or a click outside
+  closes it. Later options that tweak how the build
+  modes behave will go here too. A key you rebound for the old toggle carries over.
+- The key hint now reads *Build Options*, followed by any options that are on.
+
+### Fixed
+- A belt starting from an existing belt or lift at the foot of a hill got no lift and stayed too
+  steep. The lift now stands a few metres up the slope and the belt climbs to it, clipping the bank
+  if it has to. The same goes for a belt ending at the foot of a drop.
+- Trains derailed where a railway track built longer than the normal limit met the next track,
+  such as a station's platform. A rail dragged past the normal limit is now built as a chain of
+  joined pieces, each within it. Rebuild any over-length track to stop the derailing.
+- Ground right beside either end of a belt, too close to climb over, no longer rejects the whole
+  route or its lift. The belt clips that spot, as vanilla belts do.
+- A belt up a stepped cliff got no lifts at all when a lift's foot landed in a dip at the base of
+  the next step, below the ledge before it. That lift now stands high enough for the belt to reach
+  it from the ledge.
+- A lift climbing to a belt's end could stand up to about 2 m taller than that end, so the belt
+  humped back down to it. Where the belt can run level from the lift to the end, the lift's top
+  now meets the end's height.
+
+
+## 1.2.5
+
+### Fixed
+- Starting a belt from another belt didn't build a lift.
+
+## 1.2.4
+
+### Fixed
+- A belt across a cliff taller than the tallest conveyor lift got no lift and was left too
+  steep. The lift now stands raised, its top level with the cliff top, and the belt on the low
+  side ramps up to it.
+- A belt coming down from a raised lift or pole no longer kinks where it meets the connector. It
+  now eases away from the connector's direction before descending.
+- With a belt that needed an automatic lift, clicking on an existing support or merger did nothing,
+  even though the belt showed as valid. It now builds and connects.
+- A belt passing close to a rock wall treated the top of that rock as ground, so it tried to climb
+  over the cliff with a huge lift and got rejected, most often when ending on a support on a ledge.
+  Rock beside the belt no longer lifts it when the belt's own line is clear.
+- A lift on sloping ground stood too far below a raised support or merger for the belt to reach it.
+  The lift now stands high enough for the belt to reach the end.
+
 ## 1.2.3
 
 ### Fixed

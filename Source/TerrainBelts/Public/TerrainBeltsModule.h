@@ -26,9 +26,20 @@ private:
 	// access to the holograms' protected/private state, and the hook lambdas inside
 	// RegisterHooks share that access.
 	static void RegisterHooks();
+	// Better Straight pipe build mode, in TerrainBeltsBetterStraight.cpp.
+	static void RegisterBetterStraightHooks();
+	// Attachments build option, in TerrainBeltsAttachments.cpp: holes where a belt, lift or pipe
+	// passes through a foundation or wall.
+	static void RegisterAttachmentHooks();
+	static void UpdateAttachmentHoles(AFGHologram* Hologram);
+	static void AddAttachmentIgnoredActors(const AFGHologram* Hologram, TSet<AActor*>& IgnoredActors);
 	static void RemoveUnevenSurfaceDisqualifier(AFGBuildableHologram* Hologram);
 	static bool IsExemptFromUnevenFloor(const AFGHologram* Hologram);
 	static bool ShouldFollowTerrain(const AFGHologram* Hologram);
+	// Avoid Collisions: Follow Terrain, with buildings counted as obstacles (belts and pipes only).
+	static bool ShouldAvoidCollisions(const AFGHologram* Hologram);
+	// What a belt or pipe hologram connects to or replaces, which Avoid Collisions leaves out.
+	static void GetAvoidIgnoredActors(const AFGHologram* Hologram, TArray<const AActor*>& OutActors);
 
 	// Auto-lift: in Follow Terrain, a belt that meets a cliff too steep for it is split into
 	// belt -> lift -> belt, using a lift and a second belt spawned as disabled children.

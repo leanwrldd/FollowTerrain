@@ -13,6 +13,7 @@ namespace TerrainBelts
 
 	float GetLengthMultiplier(const AActor* Hologram);
 	bool AllowUnevenSurfaces(const AActor* Hologram);
+	bool ReplaceVanillaStraight(const AActor* Hologram);
 }
 
 UCLASS()

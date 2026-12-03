@@ -11,16 +11,27 @@ namespace TerrainBelts
 {
 	static const TCHAR* const LengthMultiplierPropertyName = TEXT("LengthMultiplier");
 	static const TCHAR* const AllowUnevenSurfacesPropertyName = TEXT("AllowUnevenSurfaces");
+	static const TCHAR* const ReplaceVanillaStraightPropertyName = TEXT("ReplaceVanillaStraight");
 
-	bool AllowUnevenSurfaces(const AActor* Hologram)
+	static const UConfigPropertyBool* FindBoolProperty(const AActor* Hologram, const TCHAR* Name)
 	{
 		UGameInstance* GameInstance = Hologram != nullptr ? Hologram->GetGameInstance() : nullptr;
 		const UConfigManager* Manager = GameInstance != nullptr ? GameInstance->GetSubsystem<UConfigManager>() : nullptr;
 		FConfigId Id;
 		Id.ModReference = TEXT("TerrainBelts");
 		const UConfigPropertySection* Root = Manager != nullptr ? Manager->GetConfigurationRootSection(Id) : nullptr;
-		const UConfigPropertyBool* Property = Root != nullptr
-			? Cast<UConfigPropertyBool>(Root->SectionProperties.FindRef(AllowUnevenSurfacesPropertyName)) : nullptr;
+		return Root != nullptr ? Cast<UConfigPropertyBool>(Root->SectionProperties.FindRef(Name)) : nullptr;
+	}
+
+	bool AllowUnevenSurfaces(const AActor* Hologram)
+	{
+		const UConfigPropertyBool* Property = FindBoolProperty(Hologram, AllowUnevenSurfacesPropertyName);
+		return Property == nullptr || Property->Value;
+	}
+
+	bool ReplaceVanillaStraight(const AActor* Hologram)
+	{
+		const UConfigPropertyBool* Property = FindBoolProperty(Hologram, ReplaceVanillaStraightPropertyName);
 		return Property == nullptr || Property->Value;
 	}
 
@@ -62,7 +73,7 @@ UTerrainBeltsConfiguration::UTerrainBeltsConfiguration(const FObjectInitializer&
 
 	UCP_Float* Multiplier = NewObject<UCP_Float>(Root, FloatClass, LengthMultiplierPropertyName);
 	Multiplier->DisplayName = FText::FromString(TEXT("Maximum length multiplier"));
-	Multiplier->Tooltip = FText::FromString(TEXT("Multiplies each type's normal maximum length, including conveyor lift height, in all build modes. 1 uses the normal limit; 8 allows eight times the length. Applies when you start a new placement. Use the same value on every player and server in multiplayer."));
+	Multiplier->Tooltip = FText::FromString(TEXT("Multiplies each type's normal maximum length, including conveyor lift height, in all build modes. A railway track longer than its normal limit is built as joined pieces within it. 1 uses the normal limit; 8 allows eight times the length. Applies when you start a new placement. Use the same value on every player and server in multiplayer."));
 	Multiplier->WidgetType = ECP_FloatWidgetType::CPF_Spinbox;
 	Multiplier->MinValue = MinLengthMultiplier;
 	Multiplier->MaxValue = MaxLengthMultiplier;
@@ -84,6 +95,14 @@ UTerrainBeltsConfiguration::UTerrainBeltsConfiguration(const FObjectInitializer&
 	UnevenSurfaces->Value = true;
 	UnevenSurfaces->bRequiresWorldReload = false;
 	Root->SectionProperties.Add(AllowUnevenSurfacesPropertyName, UnevenSurfaces);
+
+	UConfigPropertyBool* ReplaceStraight = NewObject<UConfigPropertyBool>(Root, BoolClass, ReplaceVanillaStraightPropertyName);
+	ReplaceStraight->DisplayName = FText::FromString(TEXT("Better Straight replaces vanilla Straight"));
+	ReplaceStraight->Tooltip = FText::FromString(TEXT("Pipes and hypertubes: removes the vanilla Straight build mode and puts Better Straight in its place. Turn off to keep both. Applies to the next pipe you pick up."));
+	ReplaceStraight->DefaultValue = true;
+	ReplaceStraight->Value = true;
+	ReplaceStraight->bRequiresWorldReload = false;
+	Root->SectionProperties.Add(ReplaceVanillaStraightPropertyName, ReplaceStraight);
 }
 
 UTerrainBeltsGameInstanceModule::UTerrainBeltsGameInstanceModule()

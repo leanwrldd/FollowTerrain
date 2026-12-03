@@ -4,8 +4,8 @@
 import unreal
 
 ROOT = "/TerrainBelts/Input"
-# Bound while the build gun is building, so the key only works while placing something.
-PARENT_CONTEXT = "/Game/FactoryGame/Inputs/Equipment/Buildgun/Build/MC_BuildGunBuild"
+# The player controller's context (Esc, map, photo mode), so the key works whatever is equipped.
+PARENT_CONTEXT = "/Game/FactoryGame/Inputs/Player/MC_PlayerController"
 CHORD_ALT = "/Game/FactoryGame/Inputs/IA_ChordAlt"
 
 tools = unreal.AssetToolsHelpers.get_asset_tools()
@@ -48,11 +48,13 @@ def make_mapping(context, action, key_name, triggers, mappable_name, display_nam
 
 toggle = get_or_create("IA_TB_ToggleFollowTerrain", unreal.InputAction)
 toggle.set_editor_property("value_type", unreal.InputActionValueType.BOOLEAN)
-toggle.set_editor_property("action_description", "Toggle Follow Terrain")
+# Opens the Build Options panel (Follow Terrain and friends). The asset and key setting keep their
+# Follow Terrain names so keys players rebound before the panel existed carry over.
+toggle.set_editor_property("action_description", "Open Build Options")
 
 # Rebindable key, shown under Options -> Controls.
 keybinds = get_or_create("MC_TB_Keybinds", unreal.FGChildInputMappingContext)
-keybinds.set_editor_property("m_display_name", "Follow Terrain")
+keybinds.set_editor_property("m_display_name", "Terrain Belts")
 keybinds.set_editor_property("m_parent_context", unreal.load_asset(PARENT_CONTEXT))
 pressed = unreal.new_object(unreal.InputTriggerPressed, outer=keybinds)
 # Alt + T. The chord uses the game's own Alt action, which its key rebinding recognises and
@@ -67,7 +69,7 @@ if alt.get_editor_property("chord_action") is None:
 if not alt.rename(outer=keybinds):
     raise RuntimeError("Could not move the Alt chord trigger into the keybind context")
 keybinds.set_editor_property("mappings", [
-    make_mapping(keybinds, toggle, "T", [pressed, alt], "TB.ToggleFollowTerrain", "Toggle Follow Terrain"),
+    make_mapping(keybinds, toggle, "T", [pressed, alt], "TB.ToggleFollowTerrain", "Open Build Options"),
 ])
 
 for asset in (toggle, keybinds):

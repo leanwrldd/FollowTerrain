@@ -1,10 +1,13 @@
 #include "TerrainBeltsModule.h"
 
+#include "TerrainBeltsBuildModes.h"
+#include "TerrainBeltsBuildOptions.h"
 #include "TerrainBeltsConfig.h"
 #include "EnhancedPlayerInput.h"
 #include "FGCharacterPlayer.h"
 #include "FGConstructDisqualifier.h"
 #include "FGFactoryConnectionComponent.h"
+#include "FGPipeConnectionComponent.h"
 #include "FGPlayerController.h"
 #include "FGRecipe.h"
 #include "FGRecipeManager.h"
@@ -12,9 +15,14 @@
 #include "Buildables/FGBuildable.h"
 #include "Buildables/FGBuildableConveyorBelt.h"
 #include "Buildables/FGBuildableConveyorLift.h"
+#include "Buildables/FGBuildablePassthrough.h"
 #include "Buildables/FGBuildablePipeHyper.h"
+#include "Buildables/FGBuildablePipeline.h"
 #include "Buildables/FGBuildablePoleConveyor.h"
 #include "Buildables/FGBuildablePoleStackable.h"
+#include "Buildables/FGBuildableRailroadTrack.h"
+#include "Buildables/FGBuildableWallPassthrough.h"
+#include "FGRailroadTrackConnectionComponent.h"
 #include "Hologram/FGConveyorBeltHologram.h"
 #include "Hologram/FGConveyorLiftHologram.h"
 #include "Hologram/FGConveyorMultiPoleHologram.h"
@@ -81,6 +89,11 @@ namespace TerrainBelts
 		// enough apart for it, and pipe steps bend at least this wide.
 		double MinBendRadius = 0.0;
 
+		// How gently the spline eases away from an end's own direction as it descends (cm), so it
+		// doesn't kink where it meets a raised lift or pole. Only holds the spline up, never down,
+		// so rising ground still wins. 0 leaves ends alone; MinBendRadius replaces it when set.
+		double EndEaseRadius = 0.0;
+
 		// Level belt/pipe supports over a flat surface keep their height instead of sagging down to
 		// GroundClearance between the supports.
 		bool bKeepLevelOnFlatGround = false;
@@ -89,13 +102,18 @@ namespace TerrainBelts
 		// ground + GroundClearance (cm) is kept as it is: dragging a short belt between two machine
 		// ports down towards an uneven floor only bent it. 0 always drapes.
 		double MaxKeptFloat = 0.0;
-
 		// Never go below the vanilla spline, only over ground that pokes above it (rails: a
 		// straight grade is what you want, not one that dips into every hollow).
 		bool bOnlyRaise = false;
 
 		// Belts must reject ground that cannot be reached from their fixed endpoints.
 		bool bEnforceIncline = false;
+
+		// With bEnforceIncline: this close to an end (cm), ground the spline can't climb over is
+		// clipped instead of rejecting the whole drape. An end can't move, so whatever stands beside
+		// it (the structure a belt or lift being continued sits on, a bank) would otherwise rule out
+		// every route from it, lifts included. 0 rejects it anywhere.
+		double EndClipDistance = 0.0;
 	};
 
 	// Belts: incline comes from the hologram's mMaxIncline, minus this margin so draped slopes
@@ -108,6 +126,7 @@ namespace TerrainBelts
 	constexpr double BeltHalfWidth = 60.0;
 	constexpr double BeltGroundSampleSpacing = 100.0;
 	constexpr double BeltVerticalBendRadius = 2500.0;
+	constexpr double BeltEndClipDistance = 400.0;
 
 	// Pipes have no incline limit, but a cap turns an elevated end into a ramp rather than a
 	// near-vertical drop. The spline runs through the pipe's centre.
@@ -208,6 +227,10 @@ namespace TerrainBelts
 	// with at least this much belt (horizontal cm) on either side of the lift.
 	constexpr double AutoLiftMinRise = 300.0;
 	constexpr double AutoLiftMinBeltLength = 300.0;
+
+	// Horizontal distance between a lift's two connectors (cm), as seen in game. The belt on one
+	// side of a lift starts this much closer to what it has to reach than the lift's own position.
+	constexpr double AutoLiftConnectorSpacing = 100.0;
 
 	// Lifts only when the belt without them would float more than this above the ground (cm)
 	// somewhere, or exceed its incline by more than this factor (rounding aside).
@@ -328,6 +351,159 @@ namespace TerrainBelts
 		return true;
 	}
 
+	// Trains derail where a railway track longer than vanilla's maximum meets the next track. So a
+	// rail dragged longer than that (with the length multiplier) is built as a chain of joined
+	// pieces, each within vanilla's limit. Set while the pieces construct, so the Construct hook
+	// doesn't split them again.
+	bool bConstructingRailPieces = false;
+
+	// Leaves a little room below vanilla's limit for the arc-length estimate.
+	constexpr double RailPieceLengthMargin = 0.97;
+	// A cut this close to an existing spline point moves onto that point.
+	constexpr double RailCutSnapDistance = 50.0;
+	constexpr int32 RailLengthSamplesPerSegment = 64;
+
+	// Cuts SplineData into the fewest pieces of equal length that are each at most MaxLength long.
+	// Each piece starts where the last one ends, with the same direction there. A cut inside a
+	// segment splits that Hermite segment exactly, so the pieces trace the original curve. Returns
+	// no pieces when the spline already fits.
+	TArray<TArray<FSplinePointData>> SplitSplineIntoPieces(const TArray<FSplinePointData>& SplineData, double MaxLength)
+	{
+		TArray<TArray<FSplinePointData>> Pieces;
+		const int32 NumSegments = SplineData.Num() - 1;
+		if (NumSegments < 1 || MaxLength <= 0.0)
+		{
+			return Pieces;
+		}
+
+		// Cumulative length at each sample, per segment.
+		TArray<TArray<double>> SampleLengths;
+		SampleLengths.SetNum(NumSegments);
+		double Total = 0.0;
+		for (int32 Segment = 0; Segment < NumSegments; ++Segment)
+		{
+			const FSplinePointData& A = SplineData[Segment];
+			const FSplinePointData& B = SplineData[Segment + 1];
+			TArray<double>& Lengths = SampleLengths[Segment];
+			Lengths.SetNum(RailLengthSamplesPerSegment + 1);
+			Lengths[0] = Total;
+			FVector Previous = A.Location;
+			for (int32 Sample = 1; Sample <= RailLengthSamplesPerSegment; ++Sample)
+			{
+				const double T = double(Sample) / RailLengthSamplesPerSegment;
+				const FVector Location = FMath::CubicInterp(A.Location, A.LeaveTangent, B.Location, B.ArriveTangent, T);
+				Total += FVector::Dist(Previous, Location);
+				Lengths[Sample] = Total;
+				Previous = Location;
+			}
+		}
+		const int32 NumPieces = FMath::CeilToInt32(Total / MaxLength);
+		if (NumPieces <= 1)
+		{
+			return Pieces;
+		}
+
+		// Where each cut falls: a segment and the parameter on it (0 or 1 for an existing point).
+		struct FCut
+		{
+			int32 Segment;
+			double T;
+		};
+		TArray<FCut> Cuts;
+		for (int32 CutIndex = 1; CutIndex < NumPieces; ++CutIndex)
+		{
+			const double Distance = Total * CutIndex / NumPieces;
+			int32 Segment = 0;
+			while (Segment + 1 < NumSegments && SampleLengths[Segment].Last() < Distance)
+			{
+				++Segment;
+			}
+			const TArray<double>& Lengths = SampleLengths[Segment];
+			if (Distance - Lengths[0] < RailCutSnapDistance)
+			{
+				Cuts.Add({Segment, 0.0});
+				continue;
+			}
+			if (Lengths.Last() - Distance < RailCutSnapDistance)
+			{
+				Cuts.Add({Segment, 1.0});
+				continue;
+			}
+			int32 Sample = 1;
+			while (Sample < RailLengthSamplesPerSegment && Lengths[Sample] < Distance)
+			{
+				++Sample;
+			}
+			const double Fraction = (Distance - Lengths[Sample - 1]) / FMath::Max(Lengths[Sample] - Lengths[Sample - 1], UE_KINDA_SMALL_NUMBER);
+			Cuts.Add({Segment, (Sample - 1 + Fraction) / RailLengthSamplesPerSegment});
+		}
+
+		// Insert a point at each cut inside a segment, and note the index of every cut point.
+		TArray<FSplinePointData> Refined{SplineData[0]};
+		TArray<int32> CutIndices;
+		int32 NextCut = 0;
+		for (int32 Segment = 0; Segment < NumSegments; ++Segment)
+		{
+			FSplinePointData B = SplineData[Segment + 1];
+			double Consumed = 0.0; // the part of this segment's parameter range already split off
+			bool bCutAtEnd = false;
+			for (; NextCut < Cuts.Num() && Cuts[NextCut].Segment == Segment; ++NextCut)
+			{
+				const double CutT = Cuts[NextCut].T;
+				if (CutT <= 0.0)
+				{
+					CutIndices.AddUnique(Refined.Num() - 1);
+					continue;
+				}
+				if (CutT >= 1.0)
+				{
+					bCutAtEnd = true;
+					continue;
+				}
+				// Split what is left of the segment, its parameter rescaled to [0, 1].
+				FSplinePointData& A = Refined.Last();
+				const double T = (CutT - Consumed) / (1.0 - Consumed);
+				const FVector Location = FMath::CubicInterp(A.Location, A.LeaveTangent, B.Location, B.ArriveTangent, T);
+				const FVector Derivative = FMath::CubicInterpDerivative(A.Location, A.LeaveTangent, B.Location, B.ArriveTangent, T);
+				A.LeaveTangent *= T;
+				B.ArriveTangent *= 1.0 - T;
+				Refined.Emplace(Location, Derivative * T, Derivative * (1.0 - T));
+				CutIndices.Add(Refined.Num() - 1);
+				Consumed = CutT;
+			}
+			Refined.Add(B);
+			if (bCutAtEnd)
+			{
+				CutIndices.AddUnique(Refined.Num() - 1);
+			}
+		}
+
+		// Slice between cuts. Inner ends get matching tangents on both sides, as vanilla's ends have.
+		const int32 LastIndex = Refined.Num() - 1;
+		CutIndices.RemoveAll([LastIndex](int32 Index) { return Index <= 0 || Index >= LastIndex; });
+		CutIndices.Sort();
+		CutIndices.Add(LastIndex);
+		int32 StartIndex = 0;
+		for (const int32 EndIndex : CutIndices)
+		{
+			if (EndIndex <= StartIndex)
+			{
+				continue;
+			}
+			TArray<FSplinePointData>& Piece = Pieces.Emplace_GetRef(&Refined[StartIndex], EndIndex - StartIndex + 1);
+			if (StartIndex > 0)
+			{
+				Piece[0].ArriveTangent = Piece[0].LeaveTangent;
+			}
+			if (EndIndex < LastIndex)
+			{
+				Piece.Last().LeaveTangent = Piece.Last().ArriveTangent;
+			}
+			StartIndex = EndIndex;
+		}
+		return Pieces;
+	}
+
 	bool FirstTime(const TCHAR* Key)
 	{
 		static TSet<FString> Seen;
@@ -336,10 +512,84 @@ namespace TerrainBelts
 		return !bAlreadySeen;
 	}
 
+	// Once per reason and route, to the nearest few metres: "once ever" hid why every later route failed.
+	bool FirstTimeForRoute(const TCHAR* Reason, const FVector& From, const FVector& To)
+	{
+		constexpr double Cell = 500.0;
+		return FirstTime(*FString::Printf(TEXT("%s:%d,%d,%d:%d,%d,%d"), Reason,
+			FMath::RoundToInt32(From.X / Cell), FMath::RoundToInt32(From.Y / Cell), FMath::RoundToInt32(From.Z / Cell),
+			FMath::RoundToInt32(To.X / Cell), FMath::RoundToInt32(To.Y / Cell), FMath::RoundToInt32(To.Z / Cell)));
+	}
+
+	// Avoid Collisions: while a belt or pipe hologram is shaped with it on, buildable actors count as
+	// ground like terrain does, and foundations count at any height, so the route rises over them.
+	// What the hologram connects to (the machine, pole, belt or floor hole at either end, a belt
+	// being upgraded) is left out, or every route from a machine port would have to climb the
+	// machine. Set for the duration of one hook call on the game thread; see FAvoidScope.
+	struct FAvoidContext
+	{
+		bool bActive = false;
+		TArray<const AActor*, TInlineAllocator<8>> Ignored;
+	};
+	FAvoidContext Avoid;
+
+	// Near either end, buildings count only up to what the end could climb over from there (cm), as
+	// for belts' EndClipDistance. The structure an end stands on or against is often drawn by an
+	// instance manager, so it can't be left out by actor.
+	// Only right at the end: a 4 m zone hid a wall standing just before a belt's end.
+	constexpr double AvoidEndClipDistance = 100.0;
+
+	// Checking a route for buildings it passes through: a belt is probed by a sphere this big (cm)
+	// this far above its spline (the spline runs along its underside), a pipe by one this fraction
+	// of its half width around its centre line. Small, so a belt or pipe resting on a floor or
+	// running beside a wall doesn't count as going through it.
+	constexpr double AvoidBeltProbeRadius = 25.0;
+	constexpr double AvoidBeltProbeHeight = 50.0;
+	constexpr double AvoidPipeProbeScale = 0.6;
+
+	class FAvoidScope
+	{
+	public:
+		FAvoidScope(bool bActive, TConstArrayView<const AActor*> Ignored = {})
+			: Previous(MoveTemp(Avoid))
+		{
+			Avoid = FAvoidContext();
+			Avoid.bActive = bActive;
+			for (const AActor* Actor : Ignored)
+			{
+				if (Actor != nullptr)
+				{
+					Avoid.Ignored.AddUnique(Actor);
+				}
+			}
+		}
+		~FAvoidScope()
+		{
+			Avoid = MoveTemp(Previous);
+		}
+		FAvoidScope(const FAvoidScope&) = delete;
+		FAvoidScope& operator=(const FAvoidScope&) = delete;
+
+	private:
+		FAvoidContext Previous;
+	};
+
 	bool ShouldSkipGroundHit(const FHitResult& Hit)
 	{
 		const AActor* Actor = Hit.GetActor();
-		return Actor != nullptr && (Actor->IsA<AFGBuildable>() || Actor->IsA<AFGHologram>() || Actor->IsA<AInstancedFoliageActor>());
+		if (Actor == nullptr)
+		{
+			return false;
+		}
+		if (Actor->IsA<AFGHologram>() || Actor->IsA<AInstancedFoliageActor>())
+		{
+			return true;
+		}
+		if (Avoid.bActive)
+		{
+			return Avoid.Ignored.Contains(Actor);
+		}
+		return Actor->IsA<AFGBuildable>();
 	}
 
 	// Foundations, walls and ramps aren't buildable actors in 1.2: they are instances drawn by an
@@ -377,7 +627,10 @@ namespace TerrainBelts
 					*GetNameSafe(Hit.GetActor()), *GetNameSafe(Hit.GetComponent()), bInstancedBuilding ? TEXT("yes") : TEXT("no"));
 			}
 			const bool bSkipActor = ShouldSkipGroundHit(Hit);
-			if (!bSkipActor && !(bInstancedBuilding && Hit.ImpactPoint.Z > MaxBuildingZ))
+			// With Avoid Collisions, buildable actors are buildings too, held to the same height limit
+			// (which is only finite near an end then).
+			const bool bBuilding = bInstancedBuilding || (Avoid.bActive && Hit.GetActor() != nullptr && Hit.GetActor()->IsA<AFGBuildable>());
+			if (!bSkipActor && !(bBuilding && Hit.ImpactPoint.Z > MaxBuildingZ))
 			{
 				OutHit = Hit;
 				return true;
@@ -496,8 +749,9 @@ namespace TerrainBelts
 		OutUnderZ.Reset();
 		bool bFound = false;
 		bool bAnyUnder = false;
-		double UnderZ = 0.0;
-		auto Trace = [&](const FVector2D& XY, double TraceMaxBuildingZ)
+		bool bCenterOpen = false;
+		TOptional<double> UnderFloorZ;
+		auto Trace = [&](const FVector2D& XY, double TraceMaxBuildingZ, bool bCenter)
 		{
 			double TraceZ = 0.0;
 			TOptional<double> TraceUnderZ;
@@ -506,19 +760,34 @@ namespace TerrainBelts
 				return;
 			}
 			const double TraceFloorZ = TraceUnderZ.Get(TraceZ);
-			UnderZ = bFound ? FMath::Max(UnderZ, TraceFloorZ) : TraceFloorZ;
+			const bool bFloorAboveRoute = TraceFloorZ > SplineZ + OverhangMinRise;
+			if (bCenter)
+			{
+				bCenterOpen = !bFloorAboveRoute;
+			}
+			// With the centre line in open space, a side trace whose floor is far above the route is
+			// rock beside the spline, which clips its edge. Counted, one trace catching a cliff a few
+			// cm to the side made the whole belt climb to the top of that cliff, with a huge lift, and
+			// it could never get back down to a support underneath.
+			else if (bCenterOpen && bFloorAboveRoute)
+			{
+				return;
+			}
 			OutZ = bFound ? FMath::Max(OutZ, TraceZ) : TraceZ;
 			bAnyUnder |= TraceUnderZ.IsSet();
 			bFound = true;
+			UnderFloorZ = FMath::Max(UnderFloorZ.Get(TraceFloorZ), TraceFloorZ);
 		};
-		Trace(Center, MaxBuildingZ);
+		Trace(Center, MaxBuildingZ, true);
 		if (HalfWidth > 0.0 && !Across.IsNearlyZero())
 		{
 			for (const double Side : {-HalfWidth, HalfWidth})
 			{
-				Trace(Center + Across * Side, FMath::Min(MaxBuildingZ, SplineZ));
+				// With Avoid Collisions a building at the mesh's edge is one it would clip, so it counts.
+				Trace(Center + Across * Side, Avoid.bActive ? MaxBuildingZ : FMath::Min(MaxBuildingZ, SplineZ), false);
 			}
 		}
+		const double UnderZ = UnderFloorZ.Get(OutZ);
 		if (bFound && bAnyUnder && UnderZ < OutZ)
 		{
 			OutUnderZ = UnderZ;
@@ -786,6 +1055,7 @@ namespace TerrainBelts
 		double StepLength;
 		double ExtraTraceHeadroom;
 		double GroundClearance;
+		bool bAvoid;
 		FGroundProfile Profile;
 	};
 	TMap<FObjectKey, TArray<FProfileCacheEntry>> ProfileCache;
@@ -800,7 +1070,7 @@ namespace TerrainBelts
 		for (const FProfileCacheEntry& Entry : Entries)
 		{
 			if (Entry.StepLength == Settings.StepLength && Entry.ExtraTraceHeadroom == Settings.ExtraTraceHeadroom &&
-				Entry.GroundClearance == Settings.GroundClearance && SameSplineData(Entry.Input, WorldPoints))
+				Entry.GroundClearance == Settings.GroundClearance && Entry.bAvoid == Avoid.bActive && SameSplineData(Entry.Input, WorldPoints))
 			{
 				Out = Entry.Profile;
 				return true;
@@ -821,7 +1091,7 @@ namespace TerrainBelts
 		{
 			NewEntries.RemoveAt(0);
 		}
-		NewEntries.Add({WorldPoints, Settings.StepLength, Settings.ExtraTraceHeadroom, Settings.GroundClearance, Out});
+		NewEntries.Add({WorldPoints, Settings.StepLength, Settings.ExtraTraceHeadroom, Settings.GroundClearance, Avoid.bActive, Out});
 		return true;
 	}
 
@@ -862,7 +1132,30 @@ namespace TerrainBelts
 		const double StartZ = Out.Points[0].Location.Z;
 		const double EndZ = Out.Points.Last().Location.Z;
 		const double TotalLength = Out.Along[Num - 1];
-		const double MaxBuildingZ = FMath::Max(StartZ, EndZ) + BuildingFloorTolerance;
+		// With Avoid Collisions every building is something to rise over (a platform with room under
+		// it is still passed under, as an overhang), except near the ends.
+		const double MaxBuildingZ = Avoid.bActive ? TNumericLimits<double>::Max() : FMath::Max(StartZ, EndZ) + BuildingFloorTolerance;
+		const double EndClipDistance = Avoid.bActive ? AvoidEndClipDistance : Settings.EndClipDistance;
+
+		// Beside an end, a building too tall to climb over from it is what that end stands against
+		// (a lift or support is drawn by the instance manager, so it doesn't look like a buildable),
+		// not a floor. Counted, it looked like a cliff right at the end, with no room for a lift.
+		auto BuildingLimit = [&](double Along)
+		{
+			double Limit = MaxBuildingZ;
+			if (EndClipDistance > 0.0)
+			{
+				if (Along < EndClipDistance)
+				{
+					Limit = FMath::Min(Limit, StartZ + Out.MaxSlope * Along);
+				}
+				if (TotalLength - Along < EndClipDistance)
+				{
+					Limit = FMath::Min(Limit, EndZ + Out.MaxSlope * (TotalLength - Along));
+				}
+			}
+			return Limit;
+		};
 
 		// The spline can't climb above the higher end by more than the max incline allows, so
 		// starting the trace there avoids most ceilings while still clearing any reachable hill.
@@ -883,7 +1176,7 @@ namespace TerrainBelts
 			const double Bottom = FMath::Min3(StartZ, EndZ, Point.Location.Z) - TraceSearchDistance;
 			double GroundZ;
 			TOptional<double> UnderZ;
-			const bool bFound = FindGroundZAcross(World, Hologram, FVector2D(Point.Location), AcrossDirection(Point.LeaveTangent), Settings.HalfWidth, TraceTop(Out.Along[Index]), Bottom, MaxBuildingZ, Point.Location.Z, GroundZ, UnderZ);
+			const bool bFound = FindGroundZAcross(World, Hologram, FVector2D(Point.Location), AcrossDirection(Point.LeaveTangent), Settings.HalfWidth, TraceTop(Out.Along[Index]), Bottom, BuildingLimit(Out.Along[Index]), Point.Location.Z, GroundZ, UnderZ);
 			Out.MinZ[Index] = bFound ? GroundZ + Settings.GroundClearance : Point.Location.Z;
 			if (bFound && UnderZ.IsSet())
 			{
@@ -909,7 +1202,7 @@ namespace TerrainBelts
 					const double Bottom = FMath::Min3(StartZ, EndZ, Location.Z) - TraceSearchDistance;
 					double GroundZ;
 					TOptional<double> UnderZ;
-					if (FindGroundZAcross(World, Hologram, FVector2D(Location), AcrossDirection(Tangent), Settings.HalfWidth, TraceTop(Out.Along[Segment] + T * Out.Step[Segment]), Bottom, MaxBuildingZ, Location.Z, GroundZ, UnderZ))
+					if (FindGroundZAcross(World, Hologram, FVector2D(Location), AcrossDirection(Tangent), Settings.HalfWidth, TraceTop(Out.Along[Segment] + T * Out.Step[Segment]), Bottom, BuildingLimit(Out.Along[Segment] + T * Out.Step[Segment]), Location.Z, GroundZ, UnderZ))
 					{
 						Out.Samples.Add({Segment, T, GroundZ + Settings.GroundClearance});
 						SampleUnderZ.Add(UnderZ.IsSet() ? TOptional<double>(*UnderZ + Settings.GroundClearance) : TOptional<double>());
@@ -1096,11 +1389,15 @@ namespace TerrainBelts
 			return FMath::Min(Points[0].Location.Z + MaxSlope * Distance,
 				Points.Last().Location.Z + MaxSlope * (Along.Last() - Distance)) + HeightTolerance;
 		};
+		auto MayClip = [&](double Distance)
+		{
+			return FMath::Min(Distance, Along.Last() - Distance) < Settings.EndClipDistance;
+		};
 		if (Settings.bEnforceIncline)
 		{
 			if (FMath::Abs(Points.Last().Location.Z - Points[0].Location.Z) > MaxSlope * Along.Last() + HeightTolerance)
 			{
-				if (FirstTime(TEXT("belt:unreachable-ends")))
+				if (FirstTimeForRoute(TEXT("belt:unreachable-ends"), Points[0].Location, Points.Last().Location))
 				{
 					UE_LOG(LogTerrainBelts, Display, TEXT("Belt drape rejected: endpoints %s -> %s need %.0f cm of rise over %.0f cm; maximum %.0f cm"),
 						*Points[0].Location.ToString(), *Points.Last().Location.ToString(),
@@ -1113,9 +1410,9 @@ namespace TerrainBelts
 			// those dropped the belt from an auto-lift top across an arch's crown to its end.
 			for (int32 Index = 1; Index + 1 < Num; ++Index)
 			{
-				if (MinZ[Index] - Settings.GroundClearance > ReachableHeight(Along[Index]))
+				if (MinZ[Index] - Settings.GroundClearance > ReachableHeight(Along[Index]) && !MayClip(Along[Index]))
 				{
-					if (FirstTime(TEXT("belt:unreachable-ground")))
+					if (FirstTimeForRoute(TEXT("belt:unreachable-ground"), Points[0].Location, Points.Last().Location))
 					{
 						UE_LOG(LogTerrainBelts, Display, TEXT("Belt drape rejected: ground at point %d needs Z %.0f, reachable Z %.0f; endpoints %s -> %s"),
 							Index, MinZ[Index], ReachableHeight(Along[Index]), *Points[0].Location.ToString(), *Points.Last().Location.ToString());
@@ -1125,9 +1422,9 @@ namespace TerrainBelts
 			}
 			for (const FGroundSample& Sample : Samples)
 			{
-				if (Sample.MinZ - Settings.GroundClearance > ReachableHeight(Along[Sample.Segment] + Sample.T * Step[Sample.Segment]))
+				if (Sample.MinZ - Settings.GroundClearance > ReachableHeight(Along[Sample.Segment] + Sample.T * Step[Sample.Segment]) && !MayClip(Along[Sample.Segment] + Sample.T * Step[Sample.Segment]))
 				{
-					if (FirstTime(TEXT("belt:unreachable-sample")))
+					if (FirstTimeForRoute(TEXT("belt:unreachable-sample"), Points[0].Location, Points.Last().Location))
 					{
 						UE_LOG(LogTerrainBelts, Display, TEXT("Belt drape rejected: ground sample on segment %d at %.2f needs Z %.0f, reachable Z %.0f; endpoints %s -> %s"),
 							Sample.Segment, Sample.T, Sample.MinZ, ReachableHeight(Along[Sample.Segment] + Sample.T * Step[Sample.Segment]),
@@ -1151,12 +1448,15 @@ namespace TerrainBelts
 		// point stays between two parabolas around the end's direction. Without the lower one the
 		// drape dropped straight to the ground beside a support; without the upper one it climbed
 		// a dune right beside the support. Either way the pipe kinked at the end. Near an end,
-		// the pipe may clip rising ground instead, as vanilla's does.
+		// the pipe may clip rising ground instead, as vanilla's does. Belts get the lower parabola
+		// only (EndEaseRadius): holding one under the upper parabola would push it through rising
+		// ground, or make a rise too steep and lose an auto-lift split.
 		TArray<double> MaxZ;
 		MaxZ.Init(UE_BIG_NUMBER, Num);
-		if (Settings.MinBendRadius > 0.0)
+		const bool bPipeExit = Settings.MinBendRadius > 0.0;
+		const double ExitRadius = bPipeExit ? EndExitBendScale * Settings.MinBendRadius : Settings.EndEaseRadius;
+		if (ExitRadius > 0.0)
 		{
-			const double ExitRadius = EndExitBendScale * Settings.MinBendRadius;
 			auto KeepExit = [&](const FVector& Tangent, double EndZ, auto DistanceFromEnd)
 			{
 				const double Horizontal = FVector2D(Tangent).Size();
@@ -1170,7 +1470,10 @@ namespace TerrainBelts
 					const double Distance = DistanceFromEnd(Index);
 					const double Line = EndZ + Slope * Distance;
 					const double Bend = FMath::Square(Distance) / (2.0 * ExitRadius);
-					MaxZ[Index] = FMath::Min(MaxZ[Index], Line + Bend);
+					if (bPipeExit)
+					{
+						MaxZ[Index] = FMath::Min(MaxZ[Index], Line + Bend);
+					}
 					MinZ[Index] = FMath::Max(MinZ[Index], Line - Bend);
 				}
 			};
@@ -1279,7 +1582,7 @@ namespace TerrainBelts
 		{
 			if (FMath::Abs(Points[Index + 1].Location.Z - Points[Index].Location.Z) > MaxSlope * Step[Index] + HeightTolerance)
 			{
-				if (FirstTime(TEXT("belt:solved-too-steep")))
+				if (FirstTimeForRoute(TEXT("belt:solved-too-steep"), Points[0].Location, Points.Last().Location))
 				{
 					UE_LOG(LogTerrainBelts, Display, TEXT("Belt drape rejected: solved segment %d rises %.0f cm over %.0f cm; endpoints %s -> %s"),
 						Index, FMath::Abs(Points[Index + 1].Location.Z - Points[Index].Location.Z), Step[Index],
@@ -1481,6 +1784,7 @@ namespace TerrainBelts
 			TArray<FSplinePointData> Points;
 			double Time;
 			bool bIgnoreBuildings;
+			bool bAvoid;
 			bool bClear;
 		};
 		static TMap<FObjectKey, TArray<FCachedCheck>> Checks;
@@ -1491,7 +1795,7 @@ namespace TerrainBelts
 			for (const FCachedCheck& Check : *Cached)
 			{
 				// Refresh even an unchanged route so newly placed/dismantled foundations count.
-				if (Now - Check.Time < 0.25 && Check.bIgnoreBuildings == bIgnoreBuildings && SameSplineData(Check.Points, Points))
+				if (Now - Check.Time < 0.25 && Check.bIgnoreBuildings == bIgnoreBuildings && Check.bAvoid == Avoid.bActive && SameSplineData(Check.Points, Points))
 				{
 					return Check.bClear;
 				}
@@ -1544,7 +1848,7 @@ namespace TerrainBelts
 		{
 			Entries.RemoveAt(0);
 		}
-		Entries.Add({Points, Now, bIgnoreBuildings, bClear});
+		Entries.Add({Points, Now, bIgnoreBuildings, Avoid.bActive, bClear});
 		return bClear;
 	}
 
@@ -1731,6 +2035,573 @@ namespace TerrainBelts
 	// a vertical step at the foot of it (flat - 90 degree bend -
 	// straight up or down - 90 degree bend - flat), like vanilla's horizontal-to-vertical mode.
 	// Returns false when there is no such stretch (or no room for a step), so the caller drapes.
+	// Holograms whose route Avoid Collisions couldn't shape and whose vanilla route runs through a
+	// building; CheckValidPlacement rejects them rather than build through the building.
+	TSet<FObjectKey> AvoidBlocked;
+
+	// Ends of the route this close (cm, along it) aren't checked: what an end sits on or against
+	// is often drawn by an instance manager, so it can't be told apart from other buildings.
+	constexpr double AvoidBlockedEndSkip = 100.0;
+
+	// Whether the route, as a sphere of Radius whose centre runs UpOffset above the spline, passes
+	// through a building (buildable, or foundation, wall and the like). Terrain doesn't count:
+	// Follow Terrain already deals with it. Call inside an active FAvoidScope, so what the hologram
+	// connects to is left out.
+	bool IsRouteThroughBuilding(const TArray<FSplinePointData>& SplineData, const AActor* Hologram, double Radius, double UpOffset, const AActor** OutBuilding = nullptr)
+	{
+		const TArray<FSplinePointData> Points = ToWorldPoints(SplineData, Hologram->GetActorTransform());
+		const UWorld* World = Hologram->GetWorld();
+		if (Points.Num() < 2 || World == nullptr)
+		{
+			return false;
+		}
+		// Sample the curve, with distance along it.
+		TArray<FVector> Samples{Points[0].Location};
+		TArray<double> Along{0.0};
+		for (int32 Segment = 0; Segment + 1 < Points.Num(); ++Segment)
+		{
+			const FSplinePointData& A = Points[Segment];
+			const FSplinePointData& B = Points[Segment + 1];
+			const double Span = FMath::Max3(FVector::Dist(A.Location, B.Location), A.LeaveTangent.Size(), B.ArriveTangent.Size());
+			const int32 Pieces = FMath::Max(2, FMath::CeilToInt(Span / 50.0));
+			for (int32 Piece = 1; Piece <= Pieces; ++Piece)
+			{
+				const FVector Location = FMath::CubicInterp(A.Location, A.LeaveTangent, B.Location, B.ArriveTangent, static_cast<double>(Piece) / Pieces);
+				Along.Add(Along.Last() + FVector::Dist(Samples.Last(), Location));
+				Samples.Add(Location);
+			}
+		}
+		const double Total = Along.Last();
+		const FCollisionObjectQueryParams ObjectParams(ECC_WorldStatic);
+		const FCollisionShape Shape = FCollisionShape::MakeSphere(Radius);
+		const FVector Up(0.0, 0.0, UpOffset);
+		for (int32 Index = 1; Index < Samples.Num(); ++Index)
+		{
+			if (Along[Index - 1] < AvoidBlockedEndSkip || Total - Along[Index] < AvoidBlockedEndSkip)
+			{
+				continue;
+			}
+			FCollisionQueryParams Params(SCENE_QUERY_STAT(TerrainBeltsAvoidBlocked), false, Hologram);
+			for (int32 Attempt = 0; Attempt <= MaxSkippedHits; ++Attempt)
+			{
+				FHitResult Hit;
+				if (!World->SweepSingleByObjectType(Hit, Samples[Index - 1] + Up, Samples[Index] + Up, FQuat::Identity, ObjectParams, Shape, Params))
+				{
+					break;
+				}
+				const AActor* Actor = Hit.GetActor();
+				const bool bSkip = ShouldSkipGroundHit(Hit);
+				if (!bSkip && (IsInstancedBuildingHit(Hit) || (Actor != nullptr && Actor->IsA<AFGBuildable>())))
+				{
+					if (OutBuilding != nullptr)
+					{
+						*OutBuilding = Actor;
+					}
+					return true;
+				}
+				if (bSkip && Actor != nullptr)
+				{
+					Params.AddIgnoredActor(Actor);
+				}
+				else
+				{
+					Params.AddIgnoredComponent(Hit.GetComponent());
+				}
+			}
+		}
+		return false;
+	}
+
+	// A lift's column, from just above its foot to just past its head: the foot stands on a floor,
+	// and the head rises above the output, so a lift ending level with a floor's top still crosses it.
+	constexpr double AvoidLiftFootSkip = 100.0;
+	constexpr double AvoidLiftHeadOvershoot = 60.0;
+	constexpr double AvoidLiftProbeRadius = 30.0;
+
+	// Whether a straight run from A to B, as a sphere of Radius, passes through a building. Call inside
+	// an active FAvoidScope.
+	bool IsSegmentThroughBuilding(const AActor* Hologram, const FVector& A, const FVector& B, double Radius, const AActor** OutBuilding = nullptr)
+	{
+		const UWorld* World = Hologram->GetWorld();
+		if (World == nullptr || A.Equals(B, 1.0))
+		{
+			return false;
+		}
+		const FCollisionObjectQueryParams ObjectParams(ECC_WorldStatic);
+		const FCollisionShape Shape = FCollisionShape::MakeSphere(Radius);
+		FCollisionQueryParams Params(SCENE_QUERY_STAT(TerrainBeltsAvoidLift), false, Hologram);
+		for (int32 Attempt = 0; Attempt <= MaxSkippedHits; ++Attempt)
+		{
+			FHitResult Hit;
+			if (!World->SweepSingleByObjectType(Hit, A, B, FQuat::Identity, ObjectParams, Shape, Params))
+			{
+				return false;
+			}
+			const AActor* Actor = Hit.GetActor();
+			const bool bSkip = ShouldSkipGroundHit(Hit);
+			if (!bSkip && (IsInstancedBuildingHit(Hit) || (Actor != nullptr && Actor->IsA<AFGBuildable>())))
+			{
+				if (OutBuilding != nullptr)
+				{
+					*OutBuilding = Actor;
+				}
+				return true;
+			}
+			if (bSkip && Actor != nullptr)
+			{
+				Params.AddIgnoredActor(Actor);
+			}
+			else
+			{
+				Params.AddIgnoredComponent(Hit.GetComponent());
+			}
+		}
+		return false;
+	}
+
+	void MarkAvoidBlocked(const AActor* Hologram, const TCHAR* Kind, const AActor* Building)
+	{
+		if (AvoidBlocked.Num() >= MaxProfileCacheHolograms)
+		{
+			AvoidBlocked.Reset();
+		}
+		AvoidBlocked.Add(FObjectKey(Hologram));
+		if (FirstTime(*FString::Printf(TEXT("avoid blocked:%s:%s"), Kind, *GetNameSafe(Building != nullptr ? Building->GetClass() : nullptr))))
+		{
+			UE_LOG(LogTerrainBelts, Display, TEXT("Avoid Collisions: no %s route around %s; vanilla's runs through it, so placement is blocked"), Kind, *GetNameSafe(Building));
+		}
+	}
+
+	// Avoid Collisions, going around: where no route rises over the buildings in the way, a route
+	// that goes round them is searched for on a grid of cells laid over the ground, then rounded
+	// into a spline the usual drape shapes. Moving from one cell to the next is allowed when the
+	// floor doesn't jump more than DetourMaxStep and a sphere the width of the belt or pipe, swept
+	// just above the higher floor, meets nothing but what the hologram connects to.
+	constexpr double DetourCellSize = 100.0;
+	constexpr int32 DetourMaxCells = 160 * 160; // bigger areas use bigger cells
+	constexpr int32 DetourMaxExpansions = 5000; // cells searched before giving up
+	constexpr double DetourMaxStep = 150.0; // a foundation edge, not a wall
+	constexpr double DetourClearMargin = 40.0; // kept between the mesh and what it goes round (cm)
+	constexpr double DetourBendMargin = 1.25; // corners are rounded this much wider than the tightest bend
+	constexpr double DetourHeightCost = 2.0; // climbing a metre costs as much as two metres sideways
+	constexpr double DetourCacheSeconds = 0.5;
+
+	struct FDetourGround
+	{
+		const UWorld* World;
+		const AActor* Hologram;
+		double ClearRadius;
+		double TraceTop;
+		double TraceBottom;
+		double AirZ; // floor height assumed where no ground is found
+
+		TOptional<double> SurfaceAt(const FVector2D& XY) const
+		{
+			FCollisionQueryParams Params(SCENE_QUERY_STAT(TerrainBeltsDetourGround), false, Hologram);
+			FHitResult Hit;
+			if (TraceGround(World, XY, TraceTop, TraceBottom, TNumericLimits<double>::Max(), Params, Hit))
+			{
+				return Hit.ImpactPoint.Z;
+			}
+			return {};
+		}
+
+		bool IsOpen(const FVector2D& A, const TOptional<double>& FloorA, const FVector2D& B, const TOptional<double>& FloorB) const
+		{
+			if (FloorA.IsSet() && FloorB.IsSet() && FMath::Abs(*FloorA - *FloorB) > DetourMaxStep)
+			{
+				return false;
+			}
+			const double Z = FMath::Max(FloorA.Get(AirZ), FloorB.Get(AirZ)) + ClearRadius + 20.0;
+			const FCollisionObjectQueryParams ObjectParams(ECC_WorldStatic);
+			const FCollisionShape Shape = FCollisionShape::MakeSphere(ClearRadius);
+			FCollisionQueryParams Params(SCENE_QUERY_STAT(TerrainBeltsDetourSweep), false, Hologram);
+			for (int32 Attempt = 0; Attempt <= MaxSkippedHits; ++Attempt)
+			{
+				FHitResult Hit;
+				if (!World->SweepSingleByObjectType(Hit, FVector(A, Z), FVector(B, Z), FQuat::Identity, ObjectParams, Shape, Params))
+				{
+					return true;
+				}
+				if (!ShouldSkipGroundHit(Hit) || Hit.GetActor() == nullptr)
+				{
+					return false;
+				}
+				Params.AddIgnoredActor(Hit.GetActor());
+			}
+			return false;
+		}
+
+		bool IsSegmentOpen(const FVector2D& A, const FVector2D& B, double SampleSpacing) const
+		{
+			const int32 Pieces = FMath::Max(1, FMath::CeilToInt(FVector2D::Distance(A, B) / SampleSpacing));
+			FVector2D Previous = A;
+			TOptional<double> PreviousFloor = SurfaceAt(A);
+			for (int32 Piece = 1; Piece <= Pieces; ++Piece)
+			{
+				const FVector2D Location = FMath::Lerp(A, B, static_cast<double>(Piece) / Pieces);
+				const TOptional<double> Floor = SurfaceAt(Location);
+				if (!IsOpen(Previous, PreviousFloor, Location, Floor))
+				{
+					return false;
+				}
+				Previous = Location;
+				PreviousFloor = Floor;
+			}
+			return true;
+		}
+	};
+
+	// Grid search (A*) from From to To. Returns the route as a polyline, already shortened to the
+	// fewest straight legs that stay open.
+	bool FindDetourPolyline(const FDetourGround& Ground, const FVector2D& From, const FVector2D& To, TArray<FVector2D>& OutPolyline)
+	{
+		const double Distance = FVector2D::Distance(From, To);
+		const double Margin = FMath::Clamp(Distance * 0.5, 1000.0, 3000.0);
+		const FVector2D Min = FVector2D::Min(From, To) - FVector2D(Margin);
+		const FVector2D Max = FVector2D::Max(From, To) + FVector2D(Margin);
+		double Cell = DetourCellSize;
+		while ((Max.X - Min.X) / Cell * ((Max.Y - Min.Y) / Cell) > DetourMaxCells)
+		{
+			Cell *= 1.5;
+		}
+		const int32 NumX = FMath::CeilToInt32((Max.X - Min.X) / Cell) + 1;
+		const int32 NumY = FMath::CeilToInt32((Max.Y - Min.Y) / Cell) + 1;
+		const int32 NumCells = NumX * NumY;
+		auto CenterOf = [&](int32 Index) { return Min + FVector2D(static_cast<double>(Index % NumX), static_cast<double>(Index / NumX)) * Cell; };
+		auto CellOf = [&](const FVector2D& Location)
+		{
+			const int32 X = FMath::Clamp(FMath::RoundToInt32((Location.X - Min.X) / Cell), 0, NumX - 1);
+			const int32 Y = FMath::Clamp(FMath::RoundToInt32((Location.Y - Min.Y) / Cell), 0, NumY - 1);
+			return Y * NumX + X;
+		};
+
+		// 0 not traced yet, 1 ground found, 2 no ground.
+		TArray<uint8> FloorState;
+		FloorState.SetNumZeroed(NumCells);
+		TArray<double> FloorZ;
+		FloorZ.SetNumUninitialized(NumCells);
+		auto FloorOf = [&](int32 Index) -> TOptional<double>
+		{
+			if (FloorState[Index] == 0)
+			{
+				const TOptional<double> Floor = Ground.SurfaceAt(CenterOf(Index));
+				FloorState[Index] = Floor.IsSet() ? 1 : 2;
+				FloorZ[Index] = Floor.Get(0.0);
+			}
+			return FloorState[Index] == 1 ? TOptional<double>(FloorZ[Index]) : TOptional<double>();
+		};
+
+		const int32 StartCell = CellOf(From);
+		const int32 GoalCell = CellOf(To);
+		TArray<double> Cost;
+		Cost.Init(TNumericLimits<double>::Max(), NumCells);
+		TArray<int32> Parent;
+		Parent.Init(INDEX_NONE, NumCells);
+		TBitArray<> Closed(false, NumCells);
+		struct FOpen
+		{
+			double Estimate;
+			int32 Index;
+			bool operator<(const FOpen& Other) const { return Estimate < Other.Estimate; }
+		};
+		TArray<FOpen> Open;
+		Cost[StartCell] = 0.0;
+		Open.HeapPush({FVector2D::Distance(CenterOf(StartCell), CenterOf(GoalCell)), StartCell});
+		int32 Expansions = 0;
+		bool bFound = false;
+		static const int32 Offsets[8][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}, {1, 1}, {1, -1}, {-1, 1}, {-1, -1}};
+		while (!Open.IsEmpty() && Expansions < DetourMaxExpansions)
+		{
+			FOpen Current;
+			Open.HeapPop(Current, EAllowShrinking::No);
+			if (Closed[Current.Index])
+			{
+				continue;
+			}
+			if (Current.Index == GoalCell)
+			{
+				bFound = true;
+				break;
+			}
+			Closed[Current.Index] = true;
+			++Expansions;
+			const int32 X = Current.Index % NumX;
+			const int32 Y = Current.Index / NumX;
+			const FVector2D Here = CenterOf(Current.Index);
+			const TOptional<double> HereFloor = FloorOf(Current.Index);
+			for (const auto& Offset : Offsets)
+			{
+				const int32 NX = X + Offset[0];
+				const int32 NY = Y + Offset[1];
+				if (NX < 0 || NY < 0 || NX >= NumX || NY >= NumY)
+				{
+					continue;
+				}
+				const int32 Next = NY * NumX + NX;
+				if (Closed[Next])
+				{
+					continue;
+				}
+				const FVector2D There = CenterOf(Next);
+				const TOptional<double> ThereFloor = FloorOf(Next);
+				const double Step = FVector2D::Distance(Here, There) +
+					DetourHeightCost * FMath::Abs(HereFloor.Get(Ground.AirZ) - ThereFloor.Get(Ground.AirZ));
+				if (Cost[Current.Index] + Step >= Cost[Next] || !Ground.IsOpen(Here, HereFloor, There, ThereFloor))
+				{
+					continue;
+				}
+				Cost[Next] = Cost[Current.Index] + Step;
+				Parent[Next] = Current.Index;
+				Open.HeapPush({Cost[Next] + FVector2D::Distance(There, CenterOf(GoalCell)), Next});
+			}
+		}
+		if (!bFound)
+		{
+			if (FirstTime(TEXT("detour:none")))
+			{
+				UE_LOG(LogTerrainBelts, Display, TEXT("Avoid Collisions: no way around found (%d cells searched, %.0f cm cells)"), Expansions, Cell);
+			}
+			return false;
+		}
+
+		TArray<FVector2D> Path{To};
+		for (int32 Index = Parent[GoalCell]; Index != INDEX_NONE && Index != StartCell; Index = Parent[Index])
+		{
+			Path.Add(CenterOf(Index));
+		}
+		Path.Add(From);
+		Algo::Reverse(Path);
+
+		// Shorten: from each corner, go straight to the furthest point along the path still in reach.
+		const double SampleSpacing = Cell * 0.5;
+		OutPolyline.Reset();
+		OutPolyline.Add(Path[0]);
+		int32 Here = 0;
+		while (Here < Path.Num() - 1)
+		{
+			int32 Reach = Here + 1;
+			if (!Ground.IsSegmentOpen(Path[Here], Path[Reach], SampleSpacing))
+			{
+				return false; // only the legs to From and To weren't checked by the search
+			}
+			while (Reach + 1 < Path.Num() && Ground.IsSegmentOpen(Path[Here], Path[Reach + 1], SampleSpacing))
+			{
+				++Reach;
+			}
+			OutPolyline.Add(Path[Reach]);
+			Here = Reach;
+		}
+		return true;
+	}
+
+	// Replaces SplineData (local) with a route that goes round the buildings in the way, leaving
+	// and arriving in the same directions as before, with every corner rounded to at least
+	// BendRadius. Heights are only a straight ramp between the ends: the drape fills them in.
+	// Call inside an active FAvoidScope.
+	bool BuildDetourSpline(TArray<FSplinePointData>& SplineData, const AActor* Hologram, double HalfWidth, double BendRadius)
+	{
+		const FTransform ToWorld = Hologram->GetActorTransform();
+		const TArray<FSplinePointData> Points = ToWorldPoints(SplineData, ToWorld);
+		const UWorld* World = Hologram->GetWorld();
+		if (Points.Num() < 2 || World == nullptr)
+		{
+			return false;
+		}
+		const FVector Start = Points[0].Location;
+		const FVector End = Points.Last().Location;
+		const FVector2D StartDir = FVector2D(Points[0].LeaveTangent).GetSafeNormal();
+		const FVector2D EndDir = FVector2D(Points.Last().ArriveTangent).GetSafeNormal();
+		if (StartDir.IsNearlyZero() || EndDir.IsNearlyZero())
+		{
+			return false; // a vertical end
+		}
+
+		// The same ends (and what's around them) give the same route; searching is too slow to
+		// repeat every frame while aiming.
+		struct FCachedDetour
+		{
+			FVector Start;
+			FVector End;
+			FVector2D StartDir;
+			FVector2D EndDir;
+			double Time;
+			bool bFound;
+			TArray<FSplinePointData> WorldPoints;
+		};
+		static TMap<FObjectKey, FCachedDetour> Cache;
+		const FObjectKey Key(Hologram);
+		const double Now = World->GetRealTimeSeconds();
+		if (const FCachedDetour* Cached = Cache.Find(Key))
+		{
+			if (Now - Cached->Time < DetourCacheSeconds && Cached->Start.Equals(Start, 1.0) && Cached->End.Equals(End, 1.0) &&
+				Cached->StartDir.Equals(StartDir, 0.01) && Cached->EndDir.Equals(EndDir, 0.01))
+			{
+				if (Cached->bFound)
+				{
+					SplineData = ToLocalPoints(Cached->WorldPoints, ToWorld);
+				}
+				return Cached->bFound;
+			}
+		}
+		auto Remember = [&](bool bFound, const TArray<FSplinePointData>& WorldPoints)
+		{
+			if (Cache.Num() >= MaxProfileCacheHolograms)
+			{
+				Cache.Reset();
+			}
+			Cache.Add(Key, {Start, End, StartDir, EndDir, Now, bFound, WorldPoints});
+			return bFound;
+		};
+
+		const double Radius = FMath::Max(BendRadius, 100.0) * DetourBendMargin;
+		const FDetourGround Ground{World, Hologram, HalfWidth + DetourClearMargin,
+			FMath::Max(Start.Z, End.Z) + 1500.0, FMath::Min(Start.Z, End.Z) - 3000.0,
+			FMath::Min(Start.Z, End.Z) - HalfWidth - DetourClearMargin - 20.0};
+
+		// Leave and arrive straight for a stretch, so the first and last corners have room to round.
+		const FVector2D S0(Start);
+		const FVector2D E0(End);
+		auto LeadIn = [&](const FVector2D& Origin, const FVector2D& Dir, FVector2D& Out)
+		{
+			for (const double Lead : {Radius * 2.0, Radius, 100.0})
+			{
+				Out = Origin + Dir * Lead;
+				if (Ground.IsSegmentOpen(Origin, Out, 50.0))
+				{
+					return true;
+				}
+			}
+			return false;
+		};
+		FVector2D S1;
+		FVector2D E1;
+		TArray<FVector2D> Middle;
+		if (!LeadIn(S0, StartDir, S1) || !LeadIn(E0, -EndDir, E1) || !FindDetourPolyline(Ground, S1, E1, Middle))
+		{
+			return Remember(false, {});
+		}
+
+		// The whole route as a polyline, without repeated or straight-through points.
+		TArray<FVector2D> V{S0};
+		for (const FVector2D& Location : Middle)
+		{
+			V.Add(Location);
+		}
+		V.Add(E0);
+		for (int32 Index = V.Num() - 2; Index >= 1; --Index)
+		{
+			const FVector2D In = (V[Index] - V[Index - 1]).GetSafeNormal();
+			const FVector2D Out = (V[Index + 1] - V[Index]).GetSafeNormal();
+			if (FVector2D::Distance(V[Index], V[Index - 1]) < 1.0 || FVector2D::Distance(V[Index], V[Index + 1]) < 1.0 || FVector2D::DotProduct(In, Out) > 0.9998)
+			{
+				V.RemoveAt(Index);
+			}
+		}
+		const int32 Num = V.Num();
+		TArray<FVector2D> Dir;
+		TArray<double> Length;
+		for (int32 Index = 0; Index + 1 < Num; ++Index)
+		{
+			Dir.Add((V[Index + 1] - V[Index]).GetSafeNormal());
+			Length.Add(FVector2D::Distance(V[Index], V[Index + 1]));
+		}
+
+		// Each corner is cut back by Cut[k] on either side and joined by an arc. Where two corners
+		// share a leg too short for both, both are cut back less (a tighter bend).
+		TArray<double> Turn;
+		TArray<double> Cut;
+		Turn.SetNumZeroed(Num);
+		Cut.SetNumZeroed(Num);
+		for (int32 Index = 1; Index + 1 < Num; ++Index)
+		{
+			Turn[Index] = FMath::Acos(FMath::Clamp(FVector2D::DotProduct(Dir[Index - 1], Dir[Index]), -1.0, 1.0));
+			if (Turn[Index] > FMath::DegreesToRadians(170.0))
+			{
+				return Remember(false, {});
+			}
+			Cut[Index] = Radius * FMath::Tan(Turn[Index] * 0.5);
+		}
+		for (int32 Leg = 0; Leg + 1 < Num; ++Leg)
+		{
+			const double Needed = Cut[Leg] + Cut[Leg + 1];
+			if (Needed > Length[Leg])
+			{
+				const double Scale = Length[Leg] / Needed;
+				Cut[Leg] *= Scale;
+				Cut[Leg + 1] *= Scale;
+			}
+		}
+
+		// Points with their direction; each piece between two points has one tangent size (its
+		// length for a straight piece, 4 r tan(turn / 4) for an arc).
+		TArray<FVector2D> Location{S0};
+		TArray<FVector2D> Heading{Dir[0]};
+		TArray<double> Piece;
+		for (int32 Index = 1; Index + 1 < Num; ++Index)
+		{
+			if (Cut[Index] < 0.5)
+			{
+				continue;
+			}
+			const FVector2D ArcStart = V[Index] - Dir[Index - 1] * Cut[Index];
+			const FVector2D ArcEnd = V[Index] + Dir[Index] * Cut[Index];
+			const double Straight = FVector2D::Distance(Location.Last(), ArcStart);
+			if (Straight > 1.0)
+			{
+				Piece.Add(Straight);
+				Location.Add(ArcStart);
+				Heading.Add(Dir[Index - 1]);
+			}
+			const double ArcRadius = Cut[Index] / FMath::Tan(Turn[Index] * 0.5);
+			Piece.Add(4.0 * ArcRadius * FMath::Tan(Turn[Index] * 0.25));
+			Location.Add(ArcEnd);
+			Heading.Add(Dir[Index]);
+		}
+		const double LastStraight = FVector2D::Distance(Location.Last(), E0);
+		if (LastStraight > 1.0)
+		{
+			Piece.Add(LastStraight);
+			Location.Add(E0);
+			Heading.Add(Dir.Last());
+		}
+		else
+		{
+			Location.Last() = E0;
+		}
+		if (Piece.IsEmpty())
+		{
+			return Remember(false, {});
+		}
+
+		double Total = 0.0;
+		for (const double Size : Piece)
+		{
+			Total += Size;
+		}
+		const double Slope = (End.Z - Start.Z) / Total;
+		TArray<FSplinePointData> WorldPoints;
+		double Along = 0.0;
+		for (int32 Index = 0; Index < Location.Num(); ++Index)
+		{
+			const double Arrive = Piece[FMath::Max(Index - 1, 0)];
+			const double Leave = Piece[FMath::Min(Index, Piece.Num() - 1)];
+			const double Z = Index == 0 ? Start.Z : (Index == Location.Num() - 1 ? End.Z : Start.Z + Slope * Along);
+			WorldPoints.Emplace(FVector(Location[Index], Z),
+				FVector(Heading[Index] * Arrive, Slope * Arrive), FVector(Heading[Index] * Leave, Slope * Leave));
+			if (Index < Piece.Num())
+			{
+				Along += Piece[Index];
+			}
+		}
+		if (FirstTime(TEXT("detour:found")))
+		{
+			UE_LOG(LogTerrainBelts, Display, TEXT("Avoid Collisions: going round, %d corners, %d spline points"), Num - 2, WorldPoints.Num());
+		}
+		SplineData = ToLocalPoints(WorldPoints, ToWorld);
+		return Remember(true, WorldPoints);
+	}
+
 	bool StepPipeSpline(TArray<FSplinePointData>& SplineData, const AActor* Hologram, const FDrapeSettings& Settings)
 	{
 		const FTransform ToWorld = Hologram->GetActorTransform();
@@ -2220,11 +3091,12 @@ namespace TerrainBelts
 		return NumActiveLifts(Hologram) > 0;
 	}
 
-	// Follow Terrain is a toggle rather than a build mode: while it's on, the Default, Straight and
-	// Curve modes drape over the ground. Local to this game process; the draped spline itself is
-	// what the construct message carries.
-	bool bFollowTerrainEnabled = false;
+	// Follow Terrain is a build option rather than a build mode: while it's on, the Default, Straight
+	// and Curve modes drape over the ground. See TerrainBeltsBuildOptions.h.
+	using BuildOptions::EOption;
 
+	// The input action keeps its old name, and its key setting its old "TB.ToggleFollowTerrain" id,
+	// so a key players rebound before the options panel existed carries over. It opens the panel now.
 	const TCHAR* const InputContentPath = TEXT("/TerrainBelts/Input");
 	const TCHAR* const ToggleActionPath = TEXT("/TerrainBelts/Input/IA_TB_ToggleFollowTerrain.IA_TB_ToggleFollowTerrain");
 
@@ -2245,8 +3117,8 @@ namespace TerrainBelts
 		return Action;
 	}
 
-	// The rebindable key lives in a child context of the build gun's build context, so it only
-	// works while building. The game finds child contexts through the Asset Manager, which only
+	// The rebindable key lives in a child context of the player controller's context, so it works
+	// whatever is equipped. The game finds child contexts through the Asset Manager, which only
 	// scans game feature plugins for them, so register this mod's input folder explicitly.
 	void RegisterChildInputContexts()
 	{
@@ -2259,9 +3131,13 @@ namespace TerrainBelts
 		}));
 	}
 
+	// The options key works at any time on foot, not only while building, so options can be set
+	// up before the build gun comes out.
 	void HandleInput(AFGCharacterPlayer* Player)
 	{
-		const AFGPlayerController* PlayerController = Cast<AFGPlayerController>(Player->GetController());
+		AFGPlayerController* PlayerController = Cast<AFGPlayerController>(Player->GetController());
+		BuildOptions::TickPanel(PlayerController, true);
+
 		const UEnhancedPlayerInput* PlayerInput = PlayerController != nullptr ? Cast<UEnhancedPlayerInput>(PlayerController->PlayerInput) : nullptr;
 		const UInputAction* ToggleAction = GetToggleAction();
 		const FInputActionInstance* Instance = PlayerInput != nullptr && ToggleAction != nullptr ? PlayerInput->FindActionInstanceData(ToggleAction) : nullptr;
@@ -2269,9 +3145,8 @@ namespace TerrainBelts
 		{
 			return;
 		}
-
-		bFollowTerrainEnabled = !bFollowTerrainEnabled;
-		UE_LOG(LogTerrainBelts, Display, TEXT("Follow Terrain %s"), bFollowTerrainEnabled ? TEXT("enabled") : TEXT("disabled"));
+		// While the panel is up it takes the keyboard itself, so this only ever opens it.
+		BuildOptions::TogglePanel(PlayerController, ToggleAction);
 	}
 
 	// The build gun's key hint bar. Its rows live in the Widget_BuildMode Blueprint, so they're
@@ -2291,6 +3166,8 @@ namespace TerrainBelts
 
 	TWeakObjectPtr<UUserWidget> BuildModeWidget;
 	double NextBuildModeWidgetSearch = 0.0;
+	// Whether our hint row may still be on the widget, so the hide path knows to clean it up.
+	bool bHintRowAdded = false;
 
 	// Blueprint struct members carry a generated suffix, so match on the start of their names.
 	bool FindHintRowFields(const FProperty* ArrayProperty, FTextProperty*& OutAction, FTextProperty*& OutKeyBinding)
@@ -2430,17 +3307,34 @@ namespace TerrainBelts
 		const bool bShow = Hologram != nullptr && Hologram->GetParentHologram() == nullptr &&
 			(Hologram->IsA<AFGConveyorBeltHologram>() || Hologram->IsA<AFGPipelineHologram>() || Hologram->IsA<AFGRailroadTrackHologram>());
 
+		// This runs every frame. With nothing to show and no row of ours left behind, there is
+		// nothing to clean up, so skip reading the widget's rows.
+		if (!bShow && !bHintRowAdded)
+		{
+			return;
+		}
+
 		// Only look for the widget while there's a hint to show; otherwise just clean up after it.
 		UUserWidget* Widget = bShow ? FindBuildModeWidget(Player->GetWorld()) : BuildModeWidget.Get();
+		if (Widget == nullptr)
+		{
+			// A widget that went away took our row with it.
+			if (!bShow)
+			{
+				bHintRowAdded = false;
+			}
+			return;
+		}
 		TArray<FHintRow> Rows;
-		if (Widget == nullptr || !ReadHintRows(Widget, Rows))
+		if (!ReadHintRows(Widget, Rows))
 		{
 			return;
 		}
 		const int32 Ours = Rows.IndexOfByPredicate([](const FHintRow& Row) { return Row.KeyBinding.ToString() == ToggleKeyHint; });
 		if (bShow)
 		{
-			const FText Label = bFollowTerrainEnabled ? INVTEXT("Follow Terrain: On") : INVTEXT("Follow Terrain: Off");
+			bHintRowAdded = true;
+			const FText Label = BuildOptions::HintLabel();
 			if (Ours == INDEX_NONE)
 			{
 				Rows.Add({Label, FText::FromString(ToggleKeyHint)});
@@ -2454,13 +3348,14 @@ namespace TerrainBelts
 				return;
 			}
 		}
-		else if (Ours != INDEX_NONE)
-		{
-			Rows.RemoveAt(Ours);
-		}
 		else
 		{
-			return;
+			bHintRowAdded = false;
+			if (Ours == INDEX_NONE)
+			{
+				return;
+			}
+			Rows.RemoveAt(Ours);
 		}
 		WriteHintRows(Widget, Rows);
 	}
@@ -2470,7 +3365,8 @@ bool FTerrainBeltsModule::ShouldFollowTerrain(const AFGHologram* Hologram)
 {
 	using namespace TerrainBelts;
 
-	if (!bFollowTerrainEnabled || Hologram == nullptr)
+	// Avoid Collisions is Follow Terrain with buildings counted as obstacles too.
+	if (!(BuildOptions::IsEnabled(EOption::FollowTerrain) || BuildOptions::IsEnabled(EOption::AvoidCollisions)) || Hologram == nullptr)
 	{
 		return false;
 	}
@@ -2499,6 +3395,73 @@ bool FTerrainBeltsModule::ShouldFollowTerrain(const AFGHologram* Hologram)
 	{
 		return Mode != nullptr && Hologram->IsCurrentBuildMode(Mode);
 	});
+}
+
+bool FTerrainBeltsModule::ShouldAvoidCollisions(const AFGHologram* Hologram)
+{
+	using namespace TerrainBelts;
+
+	// Rails keep plain Follow Terrain: a track has to sit on what it crosses, not rise over it.
+	return BuildOptions::IsEnabled(EOption::AvoidCollisions) && Hologram != nullptr && !Hologram->IsA<AFGRailroadTrackHologram>() &&
+		ShouldFollowTerrain(Hologram);
+}
+
+void FTerrainBeltsModule::GetAvoidIgnoredActors(const AFGHologram* Hologram, TArray<const AActor*>& OutActors)
+{
+	using namespace TerrainBelts;
+
+	auto AddOwner = [&OutActors](const UActorComponent* Component)
+	{
+		if (Component != nullptr && Component->GetOwner() != nullptr)
+		{
+			OutActors.AddUnique(Component->GetOwner());
+		}
+	};
+	if (const AFGConveyorBeltHologram* Belt = Cast<AFGConveyorBeltHologram>(Hologram))
+	{
+		// A split hands the drag's end snap to its last belt piece, so look at those too.
+		TArray<const AFGConveyorBeltHologram*, TInlineAllocator<MaxAutoLifts + 1>> Belts{Belt};
+		for (int32 Index = 0; Index < MaxAutoLifts; ++Index)
+		{
+			if (const AFGConveyorBeltHologram* Child = Cast<AFGConveyorBeltHologram>(Belt->FindChildHologramByName(BeltChildName(Index))))
+			{
+				Belts.Add(Child);
+			}
+		}
+		for (const AFGConveyorBeltHologram* Piece : Belts)
+		{
+			for (int32 End = 0; End < 2; ++End)
+			{
+				AddOwner(Piece->mSnappedConnectionComponents[End]);
+				if (Piece->mSnappedWallPassthrough[End] != nullptr)
+				{
+					OutActors.AddUnique(Piece->mSnappedWallPassthrough[End]);
+				}
+			}
+			if (Piece->mUpgradedConveyorBelt != nullptr)
+			{
+				OutActors.AddUnique(Piece->mUpgradedConveyorBelt);
+			}
+		}
+	}
+	else if (const AFGPipelineHologram* Pipe = Cast<AFGPipelineHologram>(Hologram))
+	{
+		for (int32 End = 0; End < 2; ++End)
+		{
+			AddOwner(Pipe->mSnappedConnectionComponents[End]);
+		}
+		for (const AFGBuildablePassthrough* Passthrough : Pipe->mSnappedPassthroughs)
+		{
+			if (Passthrough != nullptr)
+			{
+				OutActors.AddUnique(Passthrough);
+			}
+		}
+		if (Pipe->mUpgradedPipeline != nullptr)
+		{
+			OutActors.AddUnique(Pipe->mUpgradedPipeline);
+		}
+	}
 }
 
 void FTerrainBeltsModule::SpawnAutoLiftChildren(AFGConveyorBeltHologram* Belt, AActor* HologramOwner, const FVector& SpawnLocation)
@@ -2719,7 +3682,7 @@ bool FTerrainBeltsModule::ApplyAutoLift(AFGConveyorBeltHologram* Belt, const Ter
 	}
 
 	// Lifts come in whole steps; round up so the top clears the cliff edge. A drop taller than
-	// a lift gets the tallest lift, and the belt ramps the rest.
+	// a lift gets the tallest lift, raised so the belt ramps the rest on the low side.
 	const double TallestLift = FMath::FloorToDouble(MaxHeight / StepHeight) * StepHeight;
 	auto LiftHeightFor = [&](const FCliff& Cliff)
 	{
@@ -2758,11 +3721,41 @@ bool FTerrainBeltsModule::ApplyAutoLift(AFGConveyorBeltHologram* Belt, const Ter
 			Cliff.Low = Cliff.RunStart = Index;
 			Cliff.Rise = FMath::Abs(Profile.MinZ[Cliff.RunEnd] - Profile.MinZ[Index]);
 		}
+		// A rise right beside a low end (a belt or lift being continued at the foot of a hill)
+		// leaves no room there either. Stand the lift further up the slope, its foot as high as the
+		// belt can climb from that end (below), so it clips the bank on the way. Only if the belt
+		// can't climb the rise by itself: a level belt across a gap beside a raised end needs no lift.
+		else if (Cliff.bUphill && Profile.Along[Cliff.Low] < AutoLiftMinBeltLength &&
+			Profile.MinZ[Cliff.RunEnd] - Profile.MinZ[0] > Profile.MaxSlope * Profile.Along[Cliff.RunEnd])
+		{
+			int32 Index = Cliff.Low;
+			while (Index + 2 < Num && Profile.Along[Index] < AutoLiftMinBeltLength)
+			{
+				++Index;
+			}
+			const double TopZ = Profile.MinZ[Cliff.RunEnd];
+			Cliff.Low = Cliff.RunStart = Index;
+			Cliff.RunEnd = FMath::Max(Cliff.RunEnd, Index);
+			Cliff.Rise = FMath::Abs(TopZ - Profile.MinZ[Index]);
+		}
+		else if (!Cliff.bUphill && TotalLength - Profile.Along[Cliff.Low] < AutoLiftMinBeltLength &&
+			Profile.MinZ[Cliff.RunStart] - Profile.MinZ[Num - 1] > Profile.MaxSlope * (TotalLength - Profile.Along[Cliff.RunStart]))
+		{
+			int32 Index = Cliff.Low;
+			while (Index > 1 && TotalLength - Profile.Along[Index] < AutoLiftMinBeltLength)
+			{
+				--Index;
+			}
+			const double TopZ = Profile.MinZ[Cliff.RunStart];
+			Cliff.Low = Cliff.RunEnd = Index;
+			Cliff.RunStart = FMath::Min(Cliff.RunStart, Index);
+			Cliff.Rise = FMath::Abs(TopZ - Profile.MinZ[Index]);
+		}
 
 		const double At = Profile.Along[Cliff.Low];
 		if (Cliff.Rise > MaxHeight && FirstTime(TEXT("cliff too high")))
 		{
-			UE_LOG(LogTerrainBelts, Display, TEXT("Auto-lift: cliff of %.0f cm is taller than a lift (%.0f cm); the belt ramps the rest"), Cliff.Rise, MaxHeight);
+			UE_LOG(LogTerrainBelts, Display, TEXT("Auto-lift: cliff of %.0f cm is taller than a lift (%.0f cm)"), Cliff.Rise, MaxHeight);
 		}
 		bool bRoom = At >= AutoLiftMinBeltLength && TotalLength - At >= AutoLiftMinBeltLength;
 		for (const FCliff& Other : Chosen)
@@ -2780,7 +3773,7 @@ bool FTerrainBeltsModule::ApplyAutoLift(AFGConveyorBeltHologram* Belt, const Ter
 	}
 	if (Chosen.IsEmpty())
 	{
-		if (FirstTime(*FString::Printf(TEXT("no room for lift:%d"), Cliffs.Num())))
+		if (FirstTimeForRoute(TEXT("no room for lift"), Points[0].Location, Points.Last().Location))
 		{
 			UE_LOG(LogTerrainBelts, Display, TEXT("Auto-lift: no cliff with room for a lift (%d steep stretches, belt %.0f cm, minimum %.0f cm on each side), endpoints %s -> %s"),
 				Cliffs.Num(), TotalLength, AutoLiftMinBeltLength, *Points[0].Location.ToString(), *Points.Last().Location.ToString());
@@ -2799,6 +3792,10 @@ bool FTerrainBeltsModule::ApplyAutoLift(AFGConveyorBeltHologram* Belt, const Ter
 	// belt meets the lift in drag order (arriving, then leaving). Against the flow, that is the
 	// lift's output first.
 	TArray<double> MinZ = Profile.MinZ;
+	// Per belt piece: support clearance taken back off its ground, for a piece that runs level from
+	// a lift top to the end it was sized to meet (see "top to end" below).
+	TArray<double> PieceClearanceDrop;
+	PieceClearanceDrop.Init(0.0, Chosen.Num() + 1);
 	TArray<FVector> Entries;
 	TArray<FVector> Exits;
 	TArray<FVector> Directions;
@@ -2806,10 +3803,172 @@ bool FTerrainBeltsModule::ApplyAutoLift(AFGConveyorBeltHologram* Belt, const Ter
 	{
 		const FCliff& Cliff = Chosen[LiftIndex];
 		const int32 Low = Cliff.Low;
-		const double LowZ = LiftFootHeight(Profile, Low, Cliff.bUphill);
+		double LowZ = LiftFootHeight(Profile, Low, Cliff.bUphill);
+
+		// How far the foot may later move to bring the lift's top level with an end (below).
+		// Never below the ground with its normal clearance, nor past what the belts reaching it need.
+		double FootFloor = Profile.MinZ[Low] - ClearanceOffset;
+		double FootCeiling = UE_BIG_NUMBER;
+
+		// The belt on the foot's side must climb from the foot over the ground before it: a ledge
+		// between two lifts, with the next lift's foot down in a gully at the base of the next step.
+		// Left on the gully floor, that belt couldn't climb from the foot onto the ledge, the piece
+		// was rejected and the whole split with it. Stand the foot high enough to reach that ground,
+		// judged as FinishDrape judges it (clearance given up, ground beside a piece's end clipped).
+		{
+			const int32 Other = Cliff.bUphill ? (LiftIndex > 0 ? Chosen[LiftIndex - 1].Low : 0)
+				: (LiftIndex + 1 < Chosen.Num() ? Chosen[LiftIndex + 1].Low : Num - 1);
+			const double FootAlong = Profile.Along[Low];
+			const double OtherAlong = Profile.Along[Other];
+			const double RangeStart = FMath::Min(FootAlong, OtherAlong);
+			const double RangeEnd = FMath::Max(FootAlong, OtherAlong);
+			double GroundFootZ = -UE_BIG_NUMBER;
+			auto Consider = [&](double Along, double GroundMinZ)
+			{
+				const double FromFoot = FMath::Abs(Along - FootAlong);
+				if (Along <= RangeStart || Along >= RangeEnd ||
+					FMath::Min(FromFoot, FMath::Abs(Along - OtherAlong)) < Settings.EndClipDistance)
+				{
+					return;
+				}
+				GroundFootZ = FMath::Max(GroundFootZ, GroundMinZ - Settings.GroundClearance -
+					Profile.MaxSlope * FMath::Max(0.0, FromFoot - AutoLiftConnectorSpacing));
+			};
+			for (int32 Index = 1; Index + 1 < Num; ++Index)
+			{
+				Consider(Profile.Along[Index], MinZ[Index]);
+			}
+			for (const FGroundSample& Sample : Profile.Samples)
+			{
+				Consider(Profile.Along[Sample.Segment] + Sample.T * Profile.Step[Sample.Segment], Sample.MinZ);
+			}
+			FootFloor = FMath::Max(FootFloor, GroundFootZ);
+			if (LowZ < GroundFootZ)
+			{
+				if (FirstTimeForRoute(TEXT("raised foot for ground"), Points[0].Location, Points.Last().Location))
+				{
+					UE_LOG(LogTerrainBelts, Display, TEXT("Auto-lift: raised lift %d's foot %.0f cm so the belt can climb from it over the ground before it"),
+						LiftIndex, GroundFootZ - LowZ);
+				}
+				LowZ = GroundFootZ;
+			}
+		}
+
+		// The belt between the foot and a raised end it faces (a tall pole or a merger on a
+		// platform) can only climb so fast. Stand the foot high enough for it to reach the end.
+		// LiftFootHeight only does this over flat ground, and left on sloping ground the foot
+		// stayed down there, so that belt was too steep and the whole split was rejected.
+		const bool bFootFacesEnd = Cliff.bUphill ? LiftIndex == 0 : LiftIndex == Chosen.Num() - 1;
+		if (bFootFacesEnd)
+		{
+			const double EndZ = Points[Cliff.bUphill ? 0 : Num - 1].Location.Z;
+			const double ToEnd = Cliff.bUphill ? Profile.Along[Low] : TotalLength - Profile.Along[Low];
+			const double LowestFootZ = EndZ - Profile.MaxSlope * FMath::Max(0.0, ToEnd - AutoLiftConnectorSpacing);
+			FootFloor = FMath::Max(FootFloor, LowestFootZ);
+			if (LowZ < LowestFootZ)
+			{
+				if (FirstTime(TEXT("raised foot for end")))
+				{
+					UE_LOG(LogTerrainBelts, Display, TEXT("Auto-lift: raised the lift foot %.0f cm to reach an end %.0f cm above the ground there, %.0f cm away"),
+						LowestFootZ - LowZ, EndZ - LowZ, ToEnd);
+				}
+				LowZ = LowestFootZ;
+			}
+
+			// The same belt can't climb to a foot higher than the incline allows from a low end.
+			const double HighestFootZ = EndZ + Profile.MaxSlope * FMath::Max(0.0, ToEnd - AutoLiftConnectorSpacing);
+			FootCeiling = HighestFootZ;
+			if (LowZ > HighestFootZ)
+			{
+				if (FirstTime(TEXT("lowered foot for end")))
+				{
+					UE_LOG(LogTerrainBelts, Display, TEXT("Auto-lift: lowered the lift foot %.0f cm so the belt can reach it from an end %.0f cm away"), LowZ - HighestFootZ, ToEnd);
+				}
+				LowZ = HighestFootZ;
+			}
+		}
+
 		FCliff AdjustedCliff = Cliff;
 		AdjustedCliff.Rise = FMath::Max(0.0, Cliff.Rise - (LowZ - Profile.MinZ[Low]));
-		const double LiftHeight = LiftHeightFor(AdjustedCliff);
+		double LiftHeight = LiftHeightFor(AdjustedCliff);
+
+		// A cliff taller than the tallest lift: the rest can't be ramped on the high side, which
+		// is the cliff face itself (steeper than a belt by definition), so that piece was always
+		// rejected. Stand the lift that much higher instead, its top level with the cliff top, and
+		// let the belt on the low side ramp up to its foot, if that side is long enough to.
+		const double Excess = AdjustedCliff.Rise - LiftHeight;
+		if (Excess > 0.0)
+		{
+			const double LowSideLength = Cliff.bUphill ? Profile.Along[Low] : TotalLength - Profile.Along[Low];
+			if (Excess <= Profile.MaxSlope * (LowSideLength - AutoLiftMinBeltLength))
+			{
+				LowZ += Excess;
+				if (FirstTime(TEXT("cliff too high:raised foot")))
+				{
+					UE_LOG(LogTerrainBelts, Display, TEXT("Auto-lift: raised the lift foot %.0f cm so its top meets a %.0f cm cliff; the belt ramps up to it on the low side"), Excess, Cliff.Rise);
+				}
+			}
+		}
+
+		// A lift whose top faces an end (a pole on the ledge the belt climbs to) was sized from the
+		// ledge plus the support clearance borrowed from the other end, then rounded up a step, so
+		// its top stood up to ~2 m above that end and the belt humped down to it. If a level belt
+		// from the top to that end clears the ground there, size the lift to put its top at the
+		// end's height instead, moving the foot by less than a step within what the belts allow,
+		// and drape that last piece with the normal clearance.
+		const bool bTopFacesEnd = Cliff.bUphill ? LiftIndex == Chosen.Num() - 1 : LiftIndex == 0;
+		if (bTopFacesEnd && Excess <= 0.0)
+		{
+			if (!bFootFacesEnd)
+			{
+				FootCeiling = LowZ; // the belt before the foot was solved for this height: don't raise it
+			}
+			const double EndZ = Points[Cliff.bUphill ? Num - 1 : 0].Location.Z;
+			const double TopAlong = Profile.Along[Low];
+			const double EndAlong = Cliff.bUphill ? TotalLength : 0.0;
+			const double RangeStart = FMath::Min(TopAlong, EndAlong);
+			const double RangeEnd = FMath::Max(TopAlong, EndAlong);
+			double HighGroundZ = -UE_BIG_NUMBER; // ground under that belt, plus the normal clearance
+			for (int32 Index = 1; Index + 1 < Num; ++Index)
+			{
+				if (Profile.Along[Index] > RangeStart && Profile.Along[Index] < RangeEnd)
+				{
+					HighGroundZ = FMath::Max(HighGroundZ, Profile.MinZ[Index] - ClearanceOffset);
+				}
+			}
+			for (const FGroundSample& Sample : Profile.Samples)
+			{
+				const double Along = Profile.Along[Sample.Segment] + Sample.T * Profile.Step[Sample.Segment];
+				if (Along > RangeStart && Along < RangeEnd)
+				{
+					HighGroundZ = FMath::Max(HighGroundZ, Sample.MinZ - ClearanceOffset);
+				}
+			}
+			const double TopZ = LowZ + LiftHeight;
+			constexpr double TopTolerance = 2.0;
+			if (EndZ < TopZ - TopTolerance && EndZ >= HighGroundZ)
+			{
+				const double MaxLiftHeight = FMath::Max(TallestLift, MinHeight);
+				const double CeilHeight = FMath::CeilToDouble((EndZ - LowZ) / StepHeight - KINDA_SMALL_NUMBER) * StepHeight;
+				for (const double Height : {CeilHeight, CeilHeight - StepHeight})
+				{
+					const double FootZ = EndZ - Height;
+					if (Height < MinHeight || Height > MaxLiftHeight || FootZ < FootFloor - TopTolerance || FootZ > FootCeiling + TopTolerance)
+					{
+						continue;
+					}
+					if (FirstTimeForRoute(TEXT("top to end"), Points[0].Location, Points.Last().Location))
+					{
+						UE_LOG(LogTerrainBelts, Display, TEXT("Auto-lift: lift %d top brought from %.0f to the end's height %.0f (height %.0f -> %.0f cm, foot moved %.0f cm)"),
+							LiftIndex, TopZ, EndZ, LiftHeight, Height, FootZ - LowZ);
+					}
+					LiftHeight = Height;
+					LowZ = FootZ;
+					PieceClearanceDrop[Cliff.bUphill ? LiftIndex + 1 : LiftIndex] = ClearanceOffset;
+					break;
+				}
+			}
+		}
 
 		// Belt direction at the foot of the cliff, kept horizontal where it meets the lift.
 		FVector Direction = Points[Low].LeaveTangent.GetSafeNormal2D();
@@ -2868,13 +4027,19 @@ bool FTerrainBeltsModule::ApplyAutoLift(AFGConveyorBeltHologram* Belt, const Ter
 		// A split already uses lifts for the height changes; do not add a dip below both
 		// connectors between them. Ground above this floor still raises the belt normally.
 		const double ConnectorFloor = FMath::Min(Piece[0].Location.Z, Piece.Last().Location.Z);
+		const double ClearanceDrop = PieceClearanceDrop[PieceIndex];
 		for (int32 Index = 1; Index + 1 < PieceMinZ.Num(); ++Index)
 		{
-			PieceMinZ[Index] = FMath::Max(PieceMinZ[Index], ConnectorFloor);
+			PieceMinZ[Index] = FMath::Max(PieceMinZ[Index] - ClearanceDrop, ConnectorFloor);
 		}
-		if (!FinishDrape(Piece, PieceMinZ, Settings, SliceSamples(Profile.Samples, From, To - From)))
+		TArray<FGroundSample> PieceSamples = SliceSamples(Profile.Samples, From, To - From);
+		for (FGroundSample& Sample : PieceSamples)
 		{
-			if (FirstTime(*FString::Printf(TEXT("auto-lift:rejected-piece:%d"), PieceIndex)))
+			Sample.MinZ -= ClearanceDrop;
+		}
+		if (!FinishDrape(Piece, PieceMinZ, Settings, PieceSamples))
+		{
+			if (FirstTimeForRoute(TEXT("auto-lift:rejected-piece"), Piece[0].Location, Piece.Last().Location))
 			{
 				UE_LOG(LogTerrainBelts, Display, TEXT("Auto-lift: rejected belt piece %d of %d (%d points), endpoints %s -> %s, reversed %s"),
 					PieceIndex, Chosen.Num() + 1, Piece.Num(), *Piece[0].Location.ToString(), *Piece.Last().Location.ToString(), bReversed ? TEXT("yes") : TEXT("no"));
@@ -3206,12 +4371,109 @@ void FTerrainBeltsModule::RegisterHooks()
 			Hologram->mMaxSplineLength = BaseLength * GetLengthMultiplier(Hologram);
 		});
 
+	// The placement limit only: a rail longer than vanilla's maximum is built as several pieces
+	// (see the Construct hook below).
 	SUBSCRIBE_UOBJECT_METHOD_AFTER(AFGRailroadTrackHologram, BeginPlay,
 		[](AFGRailroadTrackHologram* Hologram)
 		{
 			const float BaseLength = Hologram->GetClass()->GetDefaultObject<AFGRailroadTrackHologram>()->mMaxLength;
 			Hologram->mMaxLength = BaseLength * GetLengthMultiplier(Hologram);
 		});
+
+	// Trains derail where a track longer than vanilla's maximum meets the next one (a station's
+	// platform track, for one), with or without Follow Terrain. So a longer rail is built as a chain
+	// of joined pieces, each within vanilla's limit, by constructing the hologram once per piece.
+	// The cost was already charged for the whole length.
+	SUBSCRIBE_UOBJECT_METHOD(AFGBuildableHologram, Construct,
+		([](auto& Scope, AFGBuildableHologram* Hologram, TArray<AActor*>& OutChildren, FNetConstructionID ConstructionID)
+		{
+			AFGRailroadTrackHologram* Rail = Cast<AFGRailroadTrackHologram>(Hologram);
+			if (Rail == nullptr || bConstructingRailPieces || Rail->GetParentHologram() != nullptr || !Rail->HasAuthority())
+			{
+				return;
+			}
+			const double PieceLength = RailPieceLengthMargin * Rail->GetClass()->GetDefaultObject<AFGRailroadTrackHologram>()->mMaxLength;
+			const TArray<TArray<FSplinePointData>> Pieces = SplitSplineIntoPieces(Rail->mSplineData, PieceLength);
+			if (Pieces.Num() < 2)
+			{
+				return;
+			}
+
+			const FTransform OriginalTransform = Rail->GetActorTransform();
+			const TArray<FSplinePointData> OriginalSpline = Rail->mSplineData;
+			UFGRailroadTrackConnectionComponent* const OriginalSnaps[2] = {Rail->mSnappedConnectionComponents[0], Rail->mSnappedConnectionComponents[1]};
+			AFGBuildableRailroadTrack* const OriginalSnappedTrack = Rail->mSnappedRailroadTrack;
+			const TArray<TObjectPtr<AFGHologram>> OriginalChildren = Rail->mChildren;
+
+			TArray<AActor*> EarlierPieces;
+			AActor* LastBuilt = nullptr;
+			{
+				TGuardValue<bool> Guard(bConstructingRailPieces, true);
+				AFGBuildableRailroadTrack* Previous = nullptr;
+				for (int32 Index = 0; Index < Pieces.Num(); ++Index)
+				{
+					const bool bFirst = Index == 0;
+					const bool bLast = Index == Pieces.Num() - 1;
+
+					// Each piece starts at its own actor location, as a vanilla track does.
+					const FVector Start = Pieces[Index][0].Location;
+					Rail->SetActorLocation(OriginalTransform.TransformPosition(Start));
+					Rail->mSplineData = Pieces[Index];
+					for (FSplinePointData& Point : Rail->mSplineData)
+					{
+						Point.Location -= Start;
+					}
+					Rail->UpdateSplineComponent();
+
+					// The first piece takes the drag's start snap (an end, or the middle of a track to
+					// split), the last its end snap, and each other start joins the previous piece.
+					Rail->mSnappedConnectionComponents[0] = bFirst ? OriginalSnaps[0] : (Previous != nullptr ? Previous->GetConnection(1) : nullptr);
+					Rail->mSnappedConnectionComponents[1] = bLast ? OriginalSnaps[1] : nullptr;
+					Rail->mSnappedRailroadTrack = bFirst ? OriginalSnappedTrack : nullptr;
+
+					// Child holograms (turnout switch controls) build once, with the last piece, when
+					// both ends are joined.
+					if (bLast)
+					{
+						Rail->mChildren = OriginalChildren;
+					}
+					else
+					{
+						Rail->mChildren.Reset();
+					}
+
+					TArray<AActor*> PieceChildren;
+					AActor* Built = Rail->Construct(bLast ? OutChildren : PieceChildren, ConstructionID);
+					if (Built == nullptr)
+					{
+						UE_LOG(LogTerrainBelts, Warning, TEXT("Rail split: piece %d of %d failed to build"), Index + 1, Pieces.Num());
+						break;
+					}
+					if (!bLast)
+					{
+						EarlierPieces.Add(Built);
+					}
+					LastBuilt = Built;
+					Previous = Cast<AFGBuildableRailroadTrack>(Built);
+				}
+			}
+
+			Rail->SetActorTransform(OriginalTransform);
+			Rail->mSplineData = OriginalSpline;
+			Rail->UpdateSplineComponent();
+			Rail->mSnappedConnectionComponents[0] = OriginalSnaps[0];
+			Rail->mSnappedConnectionComponents[1] = OriginalSnaps[1];
+			Rail->mSnappedRailroadTrack = OriginalSnappedTrack;
+			Rail->mChildren = OriginalChildren;
+
+			// Reported as children of the last piece, so whatever groups a build's actors gets them all.
+			OutChildren.Append(EarlierPieces);
+			if (FirstTime(TEXT("rail split")))
+			{
+				UE_LOG(LogTerrainBelts, Display, TEXT("Rail split: built as %d pieces of at most %.0f cm"), Pieces.Num(), PieceLength);
+			}
+			Scope.Override(LastBuilt);
+		}));
 
 	// Runs after vanilla GenerateAndUpdateSpline, and drapes whatever route the current build
 	// mode produced.
@@ -3225,13 +4487,13 @@ void FTerrainBeltsModule::RegisterHooks()
 		}
 		if (!bFollowTerrain)
 		{
-			return;
+			return false;
 		}
 
 		const int32 VanillaPoints = Hologram->mSplineData.Num();
 		if (!DrapeSpline(Hologram->mSplineData, Hologram, Settings))
 		{
-			return;
+			return false;
 		}
 		Hologram->UpdateSplineComponent();
 
@@ -3240,6 +4502,7 @@ void FTerrainBeltsModule::RegisterHooks()
 			UE_LOG(LogTerrainBelts, Display, TEXT("First %s drape: %d vanilla points -> %d draped points, max incline %.1f deg"),
 				Kind, VanillaPoints, Hologram->mSplineData.Num(), Settings.MaxInclineDegrees);
 		}
+		return true;
 	};
 
 	// The Follow Terrain key and its hint, updated each tick for the local player.
@@ -3251,6 +4514,36 @@ void FTerrainBeltsModule::RegisterHooks()
 				HandleInput(Player);
 				UpdateKeyHint(Player);
 			}
+		});
+
+	// A split hands the drag's end snap to its last belt piece, but vanilla decides on the main belt
+	// whether a click finishes it: with no snap there it waited for an end pole that a snapped end
+	// doesn't have, and the click did nothing. So the main belt holds the snap for that decision,
+	// and gives it back before anything is constructed.
+	SUBSCRIBE_UOBJECT_METHOD(AFGConveyorBeltHologram, DoMultiStepPlacement,
+		[](auto& Scope, AFGConveyorBeltHologram* Belt, bool bIsInputFromARelease)
+		{
+			if (Belt->GetParentHologram() != nullptr || NumActiveLifts(Belt) == 0 || Belt->mSnappedConnectionComponents[1] != nullptr)
+			{
+				return;
+			}
+			UFGFactoryConnectionComponent* HeldSnap = nullptr;
+			for (int32 Index = 0; Index < MaxAutoLifts && HeldSnap == nullptr; ++Index)
+			{
+				if (const AFGConveyorBeltHologram* NextBelt = Cast<AFGConveyorBeltHologram>(Belt->FindChildHologramByName(BeltChildName(Index))))
+				{
+					// A reversed piece holds it on its start.
+					HeldSnap = NextBelt->mSnappedConnectionComponents[1] != nullptr ? NextBelt->mSnappedConnectionComponents[1] : NextBelt->mSnappedConnectionComponents[0];
+				}
+			}
+			if (HeldSnap == nullptr)
+			{
+				return;
+			}
+			Belt->mSnappedConnectionComponents[1] = HeldSnap;
+			const bool bFinished = Scope(Belt, bIsInputFromARelease);
+			Belt->mSnappedConnectionComponents[1] = nullptr;
+			Scope.Override(bFinished);
 		});
 
 	SUBSCRIBE_METHOD_AFTER(AFGConveyorBeltHologram::GenerateAndUpdateSpline,
@@ -3272,21 +4565,118 @@ void FTerrainBeltsModule::RegisterHooks()
 				.HalfWidth = BeltHalfWidth,
 				.GroundSampleSpacing = BeltGroundSampleSpacing,
 				.VerticalBendRadius = BeltVerticalBendRadius,
+				.EndEaseRadius = BeltVerticalBendRadius,
 				.bKeepLevelOnFlatGround = true,
 				.MaxKeptFloat = BeltMaxKeptFloat,
-				.bEnforceIncline = true});
-			if (ShouldFollowTerrain(Hologram) && ApplyAutoLift(Hologram, Settings))
+				.bEnforceIncline = true,
+				.EndClipDistance = BeltEndClipDistance});
+			TArray<const AActor*> AvoidIgnored;
+			const bool bAvoid = ShouldAvoidCollisions(Hologram);
+			if (bAvoid)
+			{
+				GetAvoidIgnoredActors(Hologram, AvoidIgnored);
+			}
+			const FAvoidScope AvoidScope(bAvoid, AvoidIgnored);
+			AvoidBlocked.Remove(FObjectKey(Hologram));
+
+			// Automatic lifts are placed from the ground profile, which doesn't see a foundation the
+			// lift's column would climb through. With Avoid Collisions on and Attachments off (no floor
+			// hole goes in), a split with such a lift is turned down and the belt shaped some other way.
+			const AActor* LiftBuilding = nullptr;
+			auto LiftsThroughBuilding = [&]
+			{
+				if (BuildOptions::IsEnabled(EOption::Attachments))
+				{
+					return false;
+				}
+				const int32 NumLifts = NumActiveLifts(Hologram);
+				for (int32 Index = 0; Index < NumLifts; ++Index)
+				{
+					const AFGConveyorLiftHologram* Lift = Cast<AFGConveyorLiftHologram>(Hologram->FindChildHologramByName(LiftChildName(Index)));
+					if (Lift == nullptr)
+					{
+						continue;
+					}
+					const FVector Bottom = Lift->GetActorLocation();
+					const FVector Top = (Lift->mTopTransform * Lift->GetActorTransform()).GetLocation();
+					const double Height = FMath::Abs(Top.Z - Bottom.Z);
+					if (Height <= AvoidLiftFootSkip)
+					{
+						continue;
+					}
+					const FVector Up = (Top - Bottom).GetSafeNormal();
+					if (IsSegmentThroughBuilding(Hologram, Bottom + Up * AvoidLiftFootSkip, Top + Up * AvoidLiftHeadOvershoot, AvoidLiftProbeRadius, &LiftBuilding))
+					{
+						return true;
+					}
+				}
+				return false;
+			};
+			auto ApplyAvoidingLift = [&]
+			{
+				const TArray<FSplinePointData> BeforeLift = Hologram->mSplineData;
+				if (!ApplyAutoLift(Hologram, Settings))
+				{
+					return false;
+				}
+				if (!bAvoid || !LiftsThroughBuilding())
+				{
+					return true;
+				}
+				if (FirstTime(*FString::Printf(TEXT("avoid lift blocked:%s"), *GetNameSafe(LiftBuilding != nullptr ? LiftBuilding->GetClass() : nullptr))))
+				{
+					UE_LOG(LogTerrainBelts, Display, TEXT("Avoid Collisions: an automatic lift would climb through %s and Attachments is off; not using it"), *GetNameSafe(LiftBuilding));
+				}
+				DisableAutoLift(Hologram);
+				Hologram->mSplineData = BeforeLift;
+				Hologram->UpdateSplineComponent();
+				return false;
+			};
+
+			if (ShouldFollowTerrain(Hologram) && ApplyAvoidingLift())
 			{
 				return;
 			}
 			DisableAutoLift(Hologram);
+			const TArray<FSplinePointData> Vanilla = Hologram->mSplineData;
+			const AActor* Building = nullptr;
+			// The drape can still pass through a building near an end, where ground it can't climb
+			// over is clipped (a bank beside a support), so the finished route is checked whether or
+			// not it was draped.
 			DrapeHologram(Hologram, TEXT("belt"), Settings);
+			if (!bAvoid || !IsRouteThroughBuilding(Hologram->mSplineData, Hologram, AvoidBeltProbeRadius, AvoidBeltProbeHeight, &Building))
+			{
+				return;
+			}
+			// Nothing rises over what's in the way: go round it.
+			Hologram->mSplineData = Vanilla;
+			Hologram->UpdateSplineComponent();
+			TArray<FSplinePointData> Detour = Vanilla;
+			if (BuildDetourSpline(Detour, Hologram, BeltHalfWidth, Hologram->GetBendRadius()))
+			{
+				Hologram->mSplineData = Detour;
+				Hologram->UpdateSplineComponent();
+				if (ApplyAvoidingLift())
+				{
+					return;
+				}
+				DisableAutoLift(Hologram);
+				DrapeHologram(Hologram, TEXT("belt"), Settings);
+				if (!IsRouteThroughBuilding(Hologram->mSplineData, Hologram, AvoidBeltProbeRadius, AvoidBeltProbeHeight))
+				{
+					return;
+				}
+				Hologram->mSplineData = Vanilla;
+				Hologram->UpdateSplineComponent();
+			}
+			MarkAvoidBlocked(Hologram, TEXT("belt"), Building);
 		});
 
 	SUBSCRIBE_METHOD_AFTER(AFGPipelineHologram::GenerateAndUpdateSpline,
 		[DrapeHologram](AFGPipelineHologram* Hologram, const FHitResult& HitResult)
 		{
 			PipelineGroundFailures.Remove(FObjectKey(Hologram));
+			AvoidBlocked.Remove(FObjectKey(Hologram));
 			const TSubclassOf<AActor> BuildClass = Hologram->GetBuildClass();
 			const bool bHypertube = BuildClass != nullptr && BuildClass->IsChildOf(AFGBuildablePipeHyper::StaticClass());
 			const TCHAR* Kind = bHypertube ? TEXT("hypertube") : TEXT("pipe");
@@ -3315,6 +4705,13 @@ void FTerrainBeltsModule::RegisterHooks()
 				DrapeHologram(Hologram, Kind, Settings); // only logs that the hook is live
 				return;
 			}
+			TArray<const AActor*> AvoidIgnored;
+			const bool bAvoid = ShouldAvoidCollisions(Hologram);
+			if (bAvoid)
+			{
+				GetAvoidIgnoredActors(Hologram, AvoidIgnored);
+			}
+			const FAvoidScope AvoidScope(bAvoid, AvoidIgnored);
 
 			// Vertical ends keep a bend; in between, big steep slopes get a vertical step and
 			// everything else is draped. Each shape is checked with the pipe's own curvature test;
@@ -3436,8 +4833,29 @@ void FTerrainBeltsModule::RegisterHooks()
 					return;
 				}
 			}
+			const AActor* Building = nullptr;
+			if (bAvoid && IsRouteThroughBuilding(Vanilla, Hologram, Settings.HalfWidth * AvoidPipeProbeScale, 0.0, &Building))
+			{
+				// Nothing rises over what's in the way: go round it, then shape that route as above.
+				TArray<FSplinePointData> Detour = Leveled;
+				if (!bHasVerticalEnd && BuildDetourSpline(Detour, Hologram, Settings.HalfWidth, BendRadius))
+				{
+					Leveled = Detour;
+					for (int32 Attempt = AttemptStep; Attempt <= AttemptPlainDrape; ++Attempt)
+					{
+						if (Shape(Attempt))
+						{
+							return;
+						}
+					}
+				}
+				MarkAvoidBlocked(Hologram, Kind, Building);
+			}
 			Hologram->mSplineData = Vanilla;
 			Hologram->UpdateSplineComponent();
+			// Vanilla's own route is only held against the terrain, as in Follow Terrain: Avoid
+			// Collisions shapes around buildings where it can, but never blocks what vanilla allows.
+			const FAvoidScope VanillaCheckScope(false);
 			if (!HasPipelineGroundClearance(Vanilla, Hologram, Settings, true))
 			{
 				if (PipelineGroundFailures.Num() >= MaxProfileCacheHolograms)
@@ -3448,9 +4866,22 @@ void FTerrainBeltsModule::RegisterHooks()
 			}
 		});
 
+	SUBSCRIBE_UOBJECT_METHOD_AFTER(AFGConveyorBeltHologram, CheckValidPlacement,
+		[](AFGConveyorBeltHologram* Hologram)
+		{
+			if (AvoidBlocked.Contains(FObjectKey(Hologram)) && ShouldAvoidCollisions(Hologram))
+			{
+				Hologram->mConstructDisqualifiers.AddUnique(UTerrainBeltsCDRouteBlocked::StaticClass());
+			}
+		});
+
 	SUBSCRIBE_UOBJECT_METHOD_AFTER(AFGPipelineHologram, CheckValidPlacement,
 		[](AFGPipelineHologram* Hologram)
 		{
+			if (AvoidBlocked.Contains(FObjectKey(Hologram)) && ShouldAvoidCollisions(Hologram))
+			{
+				Hologram->mConstructDisqualifiers.AddUnique(UTerrainBeltsCDRouteBlocked::StaticClass());
+			}
 			if (ShouldFollowTerrain(Hologram) && PipelineGroundFailures.Contains(FObjectKey(Hologram)))
 			{
 				Hologram->mConstructDisqualifiers.AddUnique(UFGCDInvalidFloor::StaticClass());
@@ -3624,8 +5055,14 @@ void FTerrainBeltsModule::StartupModule()
 #if !WITH_EDITOR
 	// FactoryGame's editor build only has link stubs, too short for funchook to patch,
 	// so hooking there crashes the editor (and Alpakit's cook). Hooks only run in game.
+	// For unattended testing: nothing else can open the options panel.
+	TerrainBelts::BuildOptions::SetEnabled(TerrainBelts::BuildOptions::EOption::FollowTerrain, FParse::Param(FCommandLine::Get(), TEXT("TerrainBeltsFollowTerrain")));
+	TerrainBelts::BuildOptions::SetEnabled(TerrainBelts::BuildOptions::EOption::AvoidCollisions, FParse::Param(FCommandLine::Get(), TEXT("TerrainBeltsAvoidCollisions")));
+	TerrainBelts::BuildOptions::SetEnabled(TerrainBelts::BuildOptions::EOption::Attachments, FParse::Param(FCommandLine::Get(), TEXT("TerrainBeltsAttachments")));
 	TerrainBelts::RegisterChildInputContexts();
 	RegisterHooks();
+	RegisterBetterStraightHooks();
+	RegisterAttachmentHooks();
 #endif
 }
 

@@ -22,6 +22,7 @@ public class TerrainBelts : ModuleRules
 				"Foliage",
 				"NetCore",
 				"FactoryGame",
+				"AbstractInstance",
 				"SML"
 			}
 		);
